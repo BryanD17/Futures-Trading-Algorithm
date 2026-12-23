@@ -25,10 +25,12 @@ import com.topstep.trading.strategy.DefaultStrategyContext;
 import com.topstep.trading.strategy.IctHighConfluenceStrategy;
 import com.topstep.trading.strategy.KillzoneClock;
 import com.topstep.trading.strategy.KillzonePhase;
+import com.topstep.trading.strategy.LiveStrategy;
 import com.topstep.trading.strategy.SessionManager;
 import com.topstep.trading.strategy.TradeTier;
 import com.topstep.trading.strategy.InstrumentCharacteristics;
 import com.topstep.trading.strategy.TradingStrategy;
+import com.topstep.trading.strategy.momentum.MomentumTrader;
 
 import java.time.*;
 import java.util.ArrayList;
@@ -92,6 +94,11 @@ public class LiveEngineRunner {
     private final boolean STDV_OTE_MULTI_INSTRUMENT =
             com.topstep.trading.strategy.stdvote.StdvOteFactory.isEnabled()
                     && config.getBoolean("engine.multiInstrument", true);
+
+    /** The one strategy whose signals may become orders. An unreadable value throws here, before any connection. */
+    private final LiveStrategy liveStrategy = LiveStrategy.fromConfig();
+    /** Null unless {@code live.strategy=MOMENTUM}. */
+    private final MomentumTrader momentum;
 
     /** V5 Agent 01 wiring check: set at the first candle this runner sees. */
     private final AtomicBoolean firstCandleSeen = new AtomicBoolean(false);
@@ -400,6 +407,8 @@ public class LiveEngineRunner {
             }
         }
 
+        this.momentum = liveStrategy == LiveStrategy.MOMENTUM ? newMomentumTrader() : null;
+
         // Chart-in-memory wiring: register tradeable instruments' tick sizes
         // (sourced from InstrumentCharacteristics — never invented values).
         for (String s : new String[] {"MNQ", "MES", "MGC"}) {
@@ -436,6 +445,7 @@ public class LiveEngineRunner {
                 if (running.get()) {
                     candleHousekeeping(c);
                 }
+                if (momentum != null) momentum.onCandle(c);   // replayed ones too: they build today's bars
             });
             stdvOteMultiEngine.setChartEngine(chartEngine);
             stdvOteMultiEngine.setIctLibEngine(ictLibEngine);
@@ -471,7 +481,8 @@ public class LiveEngineRunner {
         eventBus.subscribe(StrategySignalEvent.class, this::handleStrategySignal);
         // AGENT-05.3: the setup that emitted an entry ended — cancel the
         // still-unfilled entry at the broker (order TTL stays the backstop).
-        eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
+        // Under MOMENTUM a V7 setup owns no order, so its end must not cancel the momentum entry.
+        if (momentum == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
 
         System.out.println("\n" + "!".repeat(60));
         System.out.println("! LIVE ENGINE INITIALIZED - account " + account + " !");
@@ -678,6 +689,7 @@ public class LiveEngineRunner {
             // the missing symbol.
             entryPlanner.seedDaily(required);
             startOrderFlow();
+            seedMomentum();
             printBootSummary();
             warmup.beginLive();
             warmupCompletedAt = Instant.now();
@@ -700,6 +712,10 @@ public class LiveEngineRunner {
                 this::monitorRisk,
                 5, 5, TimeUnit.SECONDS
             );
+
+            if (momentum != null) {
+                scheduler.scheduleAtFixedRate(this::checkMomentumFeed, 30, 30, TimeUnit.SECONDS);
+            }
 
             // Schedule stale order cleanup (every 30 seconds)
             // Cancels orders older than 90 minutes OR when killzone is CLOSING
@@ -935,10 +951,104 @@ public class LiveEngineRunner {
 
     private void printBootSummary() {
         System.out.println(BootSummary.of(
-                connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(), entryPlanner.settings(),
+                connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(),
+                momentum == null ? liveStrategy.name() : momentum.status(), entryPlanner.settings(),
                 entryPlanner.advisors().status(clock.instant(),
                         stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : List.of(DEFAULT_SYMBOL)),
                 follower != LeaderEvents.NONE));
+    }
+
+    // ── live.strategy=MOMENTUM ──────────────────────────────────────────
+
+    private MomentumTrader newMomentumTrader() {
+        if (stdvOteMultiEngine == null || !stdvOteMultiEngine.getActiveSymbols().contains(MomentumTrader.SYMBOL)
+                || !(connector instanceof BracketBroker)) {
+            throw new IllegalStateException("live.strategy=MOMENTUM needs engine.multiInstrument=true with "
+                    + MomentumTrader.SYMBOL + " in stdvote.symbols.active");
+        }
+        if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
+            throw new IllegalStateException("live.strategy=MOMENTUM needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
+        }
+        return new MomentumTrader(new MomentumEngine());
+    }
+
+    /** The narrow view of this runner that the momentum strategy works with. */
+    private final class MomentumEngine implements MomentumTrader.Engine {
+        private static final String SYMBOL = MomentumTrader.SYMBOL;
+
+        @Override public Instant now() { return clock.instant(); }
+
+        @Override public boolean isLive(Instant candleTime) {
+            WarmupGuard.Tracker w = warmup;
+            return running.get() && w != null && w.dropReason(candleTime, null) == null
+                    && !WarmupGuard.isStaleSignal(candleTime, clock.instant(), STALE_SIGNAL_THRESHOLD_SECONDS);
+        }
+
+        @Override public int position() {
+            BracketOrderManager.BracketOrder b = bracketManager.getBracket(SYMBOL);
+            Position p = accountState.getPosition(SYMBOL);
+            return p == null || (b != null && b.observeOnly) ? 0 : p.getQuantity();   // observe-only: the owner's own trade
+        }
+
+        @Override public boolean entryResting() {
+            return ladders().isActive(SYMBOL) || !executionEngine.getActiveOrdersList(SYMBOL).isEmpty();
+        }
+
+        @Override public String busy() {
+            if (accountState.hasPosition(SYMBOL) || bracketManager.hasBracket(SYMBOL)) return "a position is still open";
+            if (entryResting()) return "an order still rests";
+            BracketBroker.BrokerSnapshot snap = brokerView();
+            if (snap == null) return "the broker's view is not available";
+            if (snap.position(SYMBOL) != null) return "the broker still shows " + snap.position(SYMBOL);
+            return snap.ordersFor(SYMBOL).isEmpty() ? null : "the broker still shows orders " + snap.ordersFor(SYMBOL);
+        }
+
+        @Override public double riskPerTrade() { return riskLimits.getRiskPerTrade(); }
+
+        @Override public void enter(StrategySignalEvent signal) { eventBus.publish(signal); }
+
+        @Override public void cancelEntry(String why, Instant candleTime) {
+            handleSetupCancelled(new com.topstep.trading.event.SetupCancelledEvent(SYMBOL, why, candleTime));
+        }
+
+        @Override public void close(String why, boolean retry) {
+            BracketBroker.BrokerSnapshot snap = retry ? brokerView() : null;
+            if (snap != null && snap.position(SYMBOL) == null) {
+                // Closed already: another market order would OPEN a position. With a bracket its fill report is on the way.
+                System.err.println("[MOMENTUM] " + why + ": the broker is flat already, nothing sent");
+                if (!bracketManager.hasBracket(SYMBOL)) accountState.closePosition(SYMBOL);
+                return;
+            }
+            flattenAllPositions(why);
+        }
+
+        private BracketBroker.BrokerSnapshot brokerView() {
+            try {
+                return ((BracketBroker) connector).fetchBrokerSnapshot();
+            } catch (Exception e) {
+                com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.momentumBrokerView", e);
+                return null;
+            }
+        }
+    }
+
+    /** Never fails the start: without the history momentum does not trade, and the boot summary says so. */
+    private void seedMomentum() {
+        if (momentum == null) return;
+        try {
+            momentum.seed(connector.fetchThirtyMinuteBars(MomentumTrader.SYMBOL, MomentumTrader.HISTORY_CALENDAR_DAYS));
+        } catch (Exception e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.seedMomentum", e);
+            System.err.println("❌ ERROR momentum history not loaded: " + e.getMessage());
+        }
+    }
+
+    void checkMomentumFeed() {
+        try {
+            if (running.get()) momentum.checkFeed();
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.momentumFeed", e);
+        }
     }
 
     // ── V7: advisors + entry ladder ─────────────────────────────────────
@@ -1014,6 +1124,16 @@ public class LiveEngineRunner {
             return;
         }
 
+        // Only the strategy named by live.strategy trades; what the other one wanted is logged.
+        if (signal.getStrategy() != liveStrategy) {
+            String why = "SHADOW: live.strategy=" + liveStrategy + ", " + signal.getStrategy() + " signal not executed ("
+                    + signal.getSide() + " " + signal.getQuantity() + " @ " + signal.getEntryPrice() + ")";
+            System.out.println("\n👁 " + signal.getSymbol() + " " + why);
+            publishGate(signal, "SHADOW", why, signal.getEntryPrice(), signal.getStopPrice());
+            releaseLatch(signal, "shadow signal");
+            return;
+        }
+
         // ── FLATTEN / NO-ENTRY safety net (SACRED): no new entry inside
         // 14:45–17:00 CT whatever the session gate said.
         Instant entryTime = signal.getCandleTime() != null ? signal.getCandleTime() : Instant.now();
@@ -1030,6 +1150,16 @@ public class LiveEngineRunner {
             publishGate(signal, "PAUSED", "ENGINE: paused / kill switch / flattening — signal not executed",
                     Double.NaN, Double.NaN);
             releaseLatch(signal, "paused/kill/flattening");
+            return;
+        }
+
+        boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM;
+        // V7 setups get the news pause from their advisors; momentum has none, so the pause is asked here.
+        String newsPause = isMomentum ? entryPlanner.advisors().entryBlock(clock.instant()) : null;
+        if (newsPause != null) {
+            System.out.println("\n❌ LIVE Signal DENIED: " + newsPause);
+            publishGate(signal, "NEWS", newsPause, Double.NaN, Double.NaN);
+            releaseLatch(signal, "news pause");
             return;
         }
 
@@ -1170,10 +1300,14 @@ public class LiveEngineRunner {
                 releaseLatch(signal, "advisor skip");
                 return;
             }
-            if (entry.plan() != null && ladders() != null) {
+            // A momentum entry is a ladder of ONE limit: that path survives a crash, a lost response and a fill that
+            // races its cancel. One target means no partial and no breakeven.
+            com.topstep.trading.entry.LadderPlan plan = isMomentum
+                    ? com.topstep.trading.entry.EntryPlanner.singleRung(signal, entry.order()) : entry.plan();
+            if (plan != null && ladders() != null) {
                 executionEngine.recordSignalContext(symbol, newTier, parseConfluenceFromReason(signal.getReason()));
-                publishSignalDecision(signal, "APPROVED: ladder " + entry.plan().rungs());
-                ladders().submit(signal, entry.plan(), entryPlanner.settings().ttlMinutes());
+                publishSignalDecision(signal, "APPROVED: ladder " + plan.rungs());
+                ladders().submit(signal, plan, isMomentum ? MomentumTrader.ENTRY_TTL_MINUTES : entryPlanner.settings().ttlMinutes());
                 if (paused.get() || killSwitchActive.get()) ladders().cancelAll("paused / kill switch");   // pressed meanwhile
                 printAccountStatus();
                 return;
@@ -1819,8 +1953,9 @@ public class LiveEngineRunner {
 
         // Check current killzone phase
         KillzonePhase currentPhase = killzoneClock.getKillzonePhase(now);
-        boolean isKillzoneClosing = (currentPhase == KillzonePhase.CLOSING);
-        boolean isOutsideKillzone = !killzoneClock.isInKillzone(now);
+        // Killzones are a V7 rule; a momentum entry ends after 3 candles anyway.
+        boolean isKillzoneClosing = momentum == null && (currentPhase == KillzonePhase.CLOSING);
+        boolean isOutsideKillzone = momentum == null && !killzoneClock.isInKillzone(now);
 
         // Get all active orders across all symbols
         Map<String, Order> activeOrders = executionEngine.getActiveOrders();
