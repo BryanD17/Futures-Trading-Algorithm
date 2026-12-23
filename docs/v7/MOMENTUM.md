@@ -26,6 +26,11 @@ the day has been up 2R, it stops for the day when half of the day's best result 
 only at the end of a half hour, never in between: moving it faster ruined the result in the tests. After a start later than
 10:00 the lock is off for the rest of that day, because the engine does not know the earlier trades.
 
+**Daily profit stop** (`momentum.maxDailyProfit`, $1,550 in the practice settings): once the day is up that many dollars, open
+trade included and before fees, it closes the trade and stops for the day. To change it, edit the number in
+`~/topstep-trading/engine.properties` and start again; `0` switches it off. It checks once a minute and closes at the market
+price, so the day can end a little below the amount. After a start later than 10:00 it counts from that start.
+
 ## How it protects the account
 
 - **Stop:** 0.45% of the price away, but capped at just under the $250 a trade may lose. With MNQ above about 27,700 the cap
@@ -48,7 +53,7 @@ only at the end of a half hour, never in between: moving it faster ruined the re
 
 At the start, in the block `V7 BOOT SUMMARY`:
 
-    strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock on, 14/14 days of history)
+    strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock on, daily profit stop $1550, 14/14 days of history)
 
 It needs all 14 days. If it says `MISSING HISTORY`, it will not trade; stop and start again. In the first weeks after MNQ
 moves to a new contract month (March, June, September, December) a restart may not help: the new contract can lack old bars.
@@ -70,7 +75,7 @@ Any value other than `V7` or `MOMENTUM` stops the start with an error.
 - Backtest on TradingView candles May 2019 - Dec 2026 with these limits: 1,555 trades, about 41% winners, about +$28,100
   with one MNQ after costs, worst drop of closed trades $1,905, 2019 slightly negative; not a promise.
   Source: the script `pine/lab/lab3.pine` (branch `lab/v7-research`), run on 23 December 2026, stop 0.45%, closed at 15:30,
-  one chart load per year, without the profit lock:
+  one chart load per year, without the profit lock and the daily profit stop:
 
   | Year | Trades | Result | Worst drop |
   |---|---|---|---|

@@ -53,6 +53,7 @@ These settings only accept an account that TopstepX itself reports as a practice
 
 Momentum writes one `[MOMENTUM]` line every half hour from 10:00 to 15:30 ET, then `LIVE Signal APPROVED`, one
 `[LADDER] ... resting` and `[BRACKET] ... stop ...` when it trades. It uses one contract, no checks and no partial profit.
+It stops for the day once the day is up $1,550; change `momentum.maxDailyProfit` in `~/topstep-trading/engine.properties`, or set it to `0` to switch that off.
 The rest of this table is what V7 looks like when it trades:
 
 | Line | Meaning |
