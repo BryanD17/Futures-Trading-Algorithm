@@ -4,7 +4,7 @@ The program on your Mac watches MNQ, MES and MGC and trades MNQ and MGC on your 
 the TopstepX API. TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
 
 **The strategy lost money in its most recent tests, so this is for a practice account only.** On TradingView, 1 Nov to
-22 Dec 2026, one micro contract, commission included, account loss limit off: entry at market -$1,942 (54 trades), one
+22 Dec 2026, sizes from the script's normal risk rules ($250 a trade), fees included, account loss limit off: entry at market -$1,942 (54 trades), one
 limit order -$1,778 (43 trades), the ladder -$2,108 (84 fills). Nothing here is proven to make money; see "What is unproven".
 
 Words used below: a *limit* is an order that waits at a price; the *ladder* is up to three such orders at different prices
