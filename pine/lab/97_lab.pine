@@ -1,0 +1,195 @@
+// ==== file: 97_lab.pine ====
+// Research only. Records every raw signal with multi-timeframe features and what price did next on 1m candles.
+// Swing / trend-shift / fib-anchor logic follows "Smart Money Fibonacci OTE Engine" (c) ChartPrime, MPL 2.0.
+// FVG = the standard 3-candle gap; a gap closed through flips side (IFVG).
+labTf(int pl) =>
+    float ph = ta.pivothigh(high, pl, pl)
+    float pw = ta.pivotlow(low, pl, pl)
+    var float lh = na
+    var float ll = na
+    var int tr = 0
+    var float ah = na
+    var float al = na
+    float ph0 = lh
+    float pl0 = ll
+    if not na(ph)
+        lh := ph
+    if not na(pw)
+        ll := pw
+    if not na(ph) and not na(ph0)
+        if ph > ph0 and tr <= 0
+            tr := 1
+            al := ll
+            ah := ph
+    if not na(pw) and not na(pl0)
+        if pw < pl0 and tr >= 0
+            tr := -1
+            ah := lh
+            al := pw
+    if tr == 1 and not na(ph)
+        ah := math.max(ah, ph)
+    if tr == -1 and not na(pw)
+        al := math.min(al, pw)
+    var array<float> zt = array.new<float>()
+    var array<float> zb = array.new<float>()
+    var array<int> zd = array.new<int>()
+    if zt.size() > 0
+        for i = zt.size() - 1 to 0
+            if (zd.get(i) == 1 and close < zb.get(i)) or (zd.get(i) == -1 and close > zt.get(i))
+                zd.set(i, -2 * zd.get(i))
+            else if (zd.get(i) == 2 and close < zb.get(i)) or (zd.get(i) == -2 and close > zt.get(i))
+                zt.remove(i)
+                zb.remove(i)
+                zd.remove(i)
+    if low > high[2]
+        zt.push(low)
+        zb.push(high[2])
+        zd.push(1)
+    if high < low[2]
+        zt.push(low[2])
+        zb.push(high)
+        zd.push(-1)
+    if zt.size() > 24
+        zt.shift()
+        zb.shift()
+        zd.shift()
+    float ut = na
+    float ub = na
+    float dt = na
+    float db = na
+    float bu = 1e9
+    float bd = 1e9
+    if zt.size() > 0
+        for i = 0 to zt.size() - 1
+            float m = math.max(zb.get(i) - close, close - zt.get(i), 0.0)
+            if zd.get(i) > 0 and m <= bu
+                bu := m
+                ut := zt.get(i)
+                ub := zb.get(i)
+            if zd.get(i) < 0 and m <= bd
+                bd := m
+                dt := zt.get(i)
+                db := zb.get(i)
+    [tr, ah, al, ut, ub, dt, db]
+[aT1, aH1, aL1, aU1, aV1, aD1, aE1] = request.security_lower_tf(syminfo.tickerid, "1", labTf(10))
+lab1V = request.security_lower_tf(syminfo.tickerid, "1", close > open ? volume : close < open ? -volume : 0.0)
+[bT, bH, bL, bU, bV, bD, bE] = labTf(10)
+[cT, cH, cL, cU, cV, cD, cE] = request.security(syminfo.tickerid, "15", labTf(10))
+[dT, dH, dL, dU, dV, dD, dE] = request.security(syminfo.tickerid, "60", labTf(10))
+[eT, eH, eL, eU, eV, eD, eE] = request.security(syminfo.tickerid, "240", labTf(5))
+labF(array<float> a) => a.size() > 0 ? a.last() : na
+// one digit pair per timeframe: trend (0 against,1 none,2 with) | in the 0.5-0.79 pullback | FVG with the trade at entry | FVG against it before T1
+labCode(int d, float e, float t1, int tr, float ah, float al, float ut, float ub, float dt, float db) =>
+    float tol = 8 * TICK
+    float f = ah > al ? (d > 0 ? (ah - e) / (ah - al) : (e - al) / (ah - al)) : na
+    float st = d > 0 ? ut : dt
+    float sb = d > 0 ? ub : db
+    float ot = d > 0 ? dt : ut
+    float ob = d > 0 ? db : ub
+    bool zone = not na(st) and e <= st + tol and e >= sb - tol
+    bool opp = not na(ot) and math.max(e, t1) >= ob and math.min(e, t1) <= ot
+    str.tostring(tr * d + 1) + (f >= 0.5 and f <= 0.8 ? "1" : "0") + (zone ? "1" : "0") + (opp ? "1" : "0")
+float labBarD = lab1V.size() > 0 ? lab1V.sum() : 0.0
+float labD6 = 100 * math.sum(labBarD, 6) / math.max(math.sum(volume, 6), 1)
+float labRv = 100 * math.sum(volume, 3) / math.max(ta.sma(volume, 288) * 3, 1)
+float labVw = ta.vwap(hlc3)
+float labAtr = ta.atr(14)
+const int LV = 8
+type LabSig
+    int t
+    int d
+    float e
+    float r
+    float t1
+    string head
+    int fill = -1
+    int age = 0
+    bool gone = false
+    float last = 0.0
+    array<bool> dead
+    array<float> mfe
+    array<bool> bdead
+    array<bool> barm
+    array<float> bmfe
+var array<LabSig> labOpen = array.new<LabSig>()
+var array<string> labOut = array.new<string>()
+labK(int v) => v == 0 ? 1.0 : v == 1 ? 1.5 : v == 2 ? 2.0 : v == 3 ? 3.0 : v == 4 ? 1.0 : v == 5 ? 2.0 : v == 6 ? 0.75 : 4.0
+labT(float x) => str.tostring(math.round(x / TICK), "#")
+labClose(LabSig s) =>
+    string o = s.head + "," + str.tostring(s.fill) + "," + labT(s.last)
+    for v = 0 to LV - 1
+        o += "," + labT(s.mfe.get(v)) + (s.dead.get(v) ? "" : "a") + "," + labT(s.bmfe.get(v)) + (s.bdead.get(v) ? "" : "a")
+    o
+bool labEnd = etMin(time_close) >= 1000 and etMin(time_close) < 1080
+if barstate.isconfirmed
+    if labOpen.size() > 0
+        for q = labOpen.size() - 1 to 0
+            LabSig s = labOpen.get(q)
+            if not s.gone and ltH.size() > 0
+                for i = 0 to ltH.size() - 1
+                    s.age += 1
+                    float hh = ltH.get(i)
+                    float lo = ltL.get(i)
+                    float fav = s.d > 0 ? hh - s.e : s.e - lo
+                    float adv = s.d > 0 ? s.e - lo : hh - s.e
+                    bool now = false
+                    if s.fill < 0
+                        if adv >= TICK
+                            s.fill := s.age
+                            now := true
+                        else if fav >= s.t1 or s.age > 90
+                            s.gone := true
+                            break
+                    if s.fill >= 0
+                        for v = 0 to LV - 1
+                            bool opp = v == 4 or v == 5
+                            float f = opp ? adv : fav
+                            float a = opp ? fav : adv
+                            float k = labK(v) * s.r
+                            if not s.bdead.get(v)
+                                if a >= k or (s.barm.get(v) and a >= 0)
+                                    s.bdead.set(v, true)
+                                else if not now
+                                    s.bmfe.set(v, math.max(s.bmfe.get(v), f))
+                                    if f >= k
+                                        s.barm.set(v, true)
+                            if not s.dead.get(v)
+                                if a >= k
+                                    s.dead.set(v, true)
+                                else if not now
+                                    s.mfe.set(v, math.max(s.mfe.get(v), f))
+                    s.last := s.d > 0 ? ltC.get(i) - s.e : s.e - ltC.get(i)
+            if s.gone or labEnd or time - s.t > 86400000
+                labOut.push(labClose(s))
+                labOpen.remove(q)
+    if (coreSignalLong or coreSignalShort) and not labEnd
+        int d = coreSignalLong ? 1 : -1
+        float e = d > 0 ? math.min(sigEntryRef, close) : math.max(sigEntryRef, close)
+        float r = d > 0 ? e - sigStop : sigStop - e
+        float t1 = d > 0 ? sigT1 - e : e - sigT1
+        if r > 0 and t1 > 0
+            string h = str.tostring(int(time_close / 60000), "#") + "," + str.tostring(d) + "," + labT(e) + "," + labT(r) + "," + labT(t1) + "," + labT(math.abs(sigFinal - e)) + "," + labT(math.abs(close - e)) + "," + str.tostring(sigRaidScore) + "," + sigPdKind + "|" + sigModel + "|" + sigLevelType
+            h += "," + (aT1.size() > 0 ? labCode(d, e, sigT1, aT1.last(), labF(aH1), labF(aL1), labF(aU1), labF(aV1), labF(aD1), labF(aE1)) : "xxxx")
+            h += "," + labCode(d, e, sigT1, bT, bH, bL, bU, bV, bD, bE) + "," + labCode(d, e, sigT1, cT, cH, cL, cU, cV, cD, cE)
+            h += "," + labCode(d, e, sigT1, dT, dH, dL, dU, dV, dD, dE) + "," + labCode(d, e, sigT1, eT, eH, eL, eU, eV, eD, eE)
+            h += "," + (na(dPrevEma) ? "n" : (dPrevClose - dPrevEma) * d > 0 ? "w" : "a") + "," + str.tostring(labD6 * d, "#") + "," + str.tostring(labRv, "#") + "," + labT((close - labVw) * d) + "," + labT(labAtr) + "," + (smtNow ? "1" : "0")
+            LabSig s = LabSig.new(time_close, d, e, r, t1, h)
+            s.dead := array.new<bool>(LV, false)
+            s.mfe := array.new<float>(LV, 0.0)
+            s.bdead := array.new<bool>(LV, false)
+            s.barm := array.new<bool>(LV, false)
+            s.bmfe := array.new<float>(LV, 0.0)
+            labOpen.push(s)
+varip bool labDone = false
+if barstate.islast and not labDone
+    labDone := true
+    string buf0 = "LAB " + syminfo.ticker + " bars from " + str.format_time(fnFirstBarT, "yyyy-MM-dd") + " 1m from " + str.format_time(fnFirstLtfT, "yyyy-MM-dd") + " n=" + str.tostring(labOut.size())
+    log.info(buf0)
+    string buf1 = "LABD"
+    if labOut.size() > 0
+        for i = 0 to labOut.size() - 1
+            if str.length(buf1) + str.length(labOut.get(i)) > 3900
+                log.info(buf1)
+                buf1 := "LABD"
+            buf1 += ";" + labOut.get(i)
+        log.info(buf1)
