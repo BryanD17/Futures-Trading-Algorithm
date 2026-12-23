@@ -35,23 +35,25 @@ The best 10% of days made 335R; all other days together lost 145R.
 
 ## Prop accounts: one simulated account started on every trading day, today's dollars
 
-| Account | Contracts | Passed | Blown |
-|---|---|---|---|
-| 50K: $2,000 end-of-day trail, $1,000 daily loss, $3,000 target | 1 | 64% | 36% |
-| same | 2 | 55% | 45% |
-| 50K: $2,000 intraday trail | 1 | 45% | 55% |
-| 50K: $1,200 intraday trail | 1 | 19% | 81% |
-| 100K: $3,000 / $2,000 daily / $6,000 target | 1 | 89% | 11% |
-| 150K: $4,500 / $3,000 daily / $9,000 target | 1 | 100% | 0% |
-| same | 2 | 74% | 26% |
+Topstep Trading Combine numbers as published on help.topstep.com on Dec 23 2026: loss limit trails the end-of-day balance and stops
+at the starting balance; best day at most 55% of the profit; the daily loss limit is optional.
 
-The same trades with the edge taken out pass the 50K 16% of the time. Median time to pass the 50K with one MNQ: 68 trading days.
-Starts overlap, so these are not independent tests, and one price history produced all of them. Treat 100% as "did not happen in this
-history", not as "cannot happen".
+| Account | MNQ | Passed | Blown | Typical time to pass |
+|---|---|---|---|---|
+| 50K: $2,000 loss limit, $1,000 daily, $3,000 target | 1 | 62% | 38% | 89 trading days |
+| same | 2 | 48% | 52% | 36 |
+| 100K: $3,000, $2,000 daily, $6,000 target | 1 | 89% | 11% | 206 |
+| 150K: $4,500, $3,000 daily, $9,000 target | 1 | 100% | 0% | 313 |
+| same | 2 | 74% | 26% | 152 |
+
+Other firms' rules, without a consistency rule: $2,000 intraday trail 45% passed, $1,200 intraday trail 19% passed (one MNQ, $3,000 target).
+The same trades with the edge taken out pass the 50K 16% of the time (without the consistency rule, where the real trades pass 64%).
+Starts overlap, so these are not independent tests, and one price history produced all of them. Treat 100% as "did not fail in this
+history", not as "cannot fail". Starts still open when the data ended are left out.
 
 ## Profit lock
 
 Once the day has been up 2R ($500), at the next 30m close set a floor at half of the best gain, and stop for the day if it is hit.
-Total 199R against 190R, worst slump 9R against 16R, 50K pass rate 68% against 64%, 150K with two contracts 86% against 74%.
-Not a clear win in the old half on the 50K (57% against 55%). It must only move at 30m closes: a check inside the bar can cut the
-total to 111R. An earlier version of this test credited the floor price after price had already passed it; these numbers are corrected.
+Total 199R against 190R, worst slump 9R against 16R. Passed with it: 50K 68% (against 62%), 100K 100% (89%), 150K with two MNQ 86% (74%).
+Better in both halves on the 50K (56% against 49%, 75% against 70%). It must only move at 30m closes: a check inside the bar can cut
+the total to 111R. An earlier version of this test credited the floor price after price had already passed it; these numbers are corrected.
