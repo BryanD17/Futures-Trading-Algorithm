@@ -1,7 +1,7 @@
 package com.topstep.api.controller;
 
 import com.topstep.trading.EngineFacade;
-import com.topstep.trading.LiveTradingRemovedException;
+import com.topstep.trading.LiveTradingDisabledException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -13,10 +13,10 @@ import java.util.Map;
  * REST controller for engine control operations (start/pause/resume/stop).
  * SECURITY NOTE: In production, this should have proper authentication!
  *
- * <p>V6 Agent 05.6: the Java engine is a research / backtest lab. Every LIVE
- * control ({@code start?mode=LIVE}, {@code killswitch}, {@code flatten}, all of
- * which were LIVE-only) answers <b>410 Gone</b> with the V6 message
- * ({@link LiveTradingRemovedException#MESSAGE}). SIM controls are unchanged.
+ * <p>V7: LIVE (Topstep API) needs {@code live.enabled=true}. When it is off,
+ * every LIVE control answers <b>403</b> with the reason
+ * ({@link LiveTradingDisabledException#MESSAGE}); when it is on but cannot run
+ * (already running, bad credentials, account refused), <b>409</b> with the reason.
  */
 @RestController
 @RequestMapping("/api/control")
@@ -24,13 +24,16 @@ public class ControlController {
 
     private final EngineFacade engine = EngineFacade.getInstance();
 
-    /** 410 Gone body for every removed LIVE control. */
-    static ResponseEntity<Map<String, String>> liveGone() {
+    /** 403 body when LIVE is switched off. */
+    private static ResponseEntity<Map<String, String>> liveDisabled() {
+        return error(HttpStatus.FORBIDDEN, LiveTradingDisabledException.MESSAGE);
+    }
+
+    private static ResponseEntity<Map<String, String>> error(HttpStatus code, String message) {
         Map<String, String> response = new HashMap<>();
-        response.put("status", "GONE");
-        response.put("message", LiveTradingRemovedException.MESSAGE);
-        response.put("liveTrading", "TradingView");
-        return ResponseEntity.status(HttpStatus.GONE).body(response);
+        response.put("status", "ERROR");
+        response.put("message", message);
+        return ResponseEntity.status(code).body(response);
     }
 
     /**
@@ -51,17 +54,20 @@ public class ControlController {
                 return ResponseEntity.ok(response);
 
             } else if ("LIVE".equalsIgnoreCase(mode)) {
-                // V6 05.6: LIVE is gone from the Java engine (R6).
-                return liveGone();
+                engine.startLive();
+                response.put("status", "STARTED");
+                response.put("mode", "LIVE");
+                response.put("message", "LIVE engine connected; loading history before it trades");
+                return ResponseEntity.ok(response);
 
             } else {
                 response.put("status", "ERROR");
-                response.put("message", "Unknown mode: " + mode + ". Supported: SIM (LIVE runs on TradingView)");
+                response.put("message", "Unknown mode: " + mode + ". Supported: SIM, LIVE");
                 return ResponseEntity.badRequest().body(response);
             }
 
-        } catch (LiveTradingRemovedException e) {
-            return liveGone();
+        } catch (LiveTradingDisabledException e) {
+            return liveDisabled();
 
         } catch (IllegalStateException e) {
             response.put("status", "ERROR");
@@ -148,25 +154,49 @@ public class ControlController {
     }
 
     /**
-     * Activate kill switch (LIVE mode only) — V6: 410 Gone.
+     * Activate kill switch (LIVE mode only) - cancel entries, flatten, block new orders.
      */
     @PostMapping("/killswitch")
     public ResponseEntity<Map<String, String>> activateKillSwitch(
             @RequestParam(defaultValue = "Manual kill switch activation") String reason) {
-        // V6 05.6: LIVE-only control; LIVE runs on TradingView (kill switch /
-        // flatten live in the relay + TradingView, RUNBOOK_TRADINGVIEW.md).
-        return liveGone();
+        if (!LiveTradingDisabledException.isLiveEnabled()) {
+            return liveDisabled();
+        }
+        try {
+            engine.activateKillSwitch(reason);
+            Map<String, String> response = new HashMap<>();
+            response.put("status", "KILL_SWITCH_ACTIVE");
+            response.put("message", "Kill switch active: entries cancelled, positions being flattened");
+            response.put("reason", reason);
+            return ResponseEntity.ok(response);
+        } catch (IllegalStateException e) {
+            return error(HttpStatus.CONFLICT, e.getMessage());
+        } catch (Exception e) {
+            return error(HttpStatus.INTERNAL_SERVER_ERROR, "Failed: " + e.getMessage());
+        }
     }
 
     /**
-     * Flatten all positions (LIVE mode only) — V6: 410 Gone.
+     * Flatten all positions (LIVE mode only).
      */
     @PostMapping("/flatten")
     public ResponseEntity<Map<String, String>> flattenPositions(
             @RequestParam(defaultValue = "Manual flatten request") String reason) {
-        // V6 05.6: LIVE-only control; LIVE runs on TradingView (kill switch /
-        // flatten live in the relay + TradingView, RUNBOOK_TRADINGVIEW.md).
-        return liveGone();
+        if (!LiveTradingDisabledException.isLiveEnabled()) {
+            return liveDisabled();
+        }
+        try {
+            engine.flattenAllPositions(reason);
+            Map<String, String> response = new HashMap<>();
+            response.put("status", "FLATTENING");
+            response.put("message", "Flattening all positions");
+            response.put("reason", reason);
+            return ResponseEntity.ok(response);
+        } catch (IllegalStateException e) {
+            return error(HttpStatus.CONFLICT, e.getMessage());
+        } catch (Exception e) {
+            return error(HttpStatus.INTERNAL_SERVER_ERROR, "Failed: " + e.getMessage());
+        }
     }
 
     /**
@@ -180,10 +210,8 @@ public class ControlController {
         status.put("running", engine.isRunning());
         status.put("paused", engine.isPaused());
         status.put("killSwitchActive", engine.isKillSwitchActive());
-        // V6 05.6: the dashboard banner reads these.
-        status.put("researchMode", true);
-        status.put("liveTrading", "TradingView");
-        status.put("banner", "Research mode — live trading on TradingView");
+        status.put("starting", engine.isStarting());
+        status.put("liveEnabled", LiveTradingDisabledException.isLiveEnabled());
 
         return ResponseEntity.ok(status);
     }

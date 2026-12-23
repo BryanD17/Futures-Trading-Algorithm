@@ -15,21 +15,40 @@ import SetupPanel from './components/SetupPanel'
 import BotChart from './components/BotChart'
 import { StatusService } from './services/api'
 
+/** The real mode, from GET /api/status. */
+function bannerText(status: any): string {
+  if (!status) return 'Engine not reachable'
+  if (status.mode === 'LIVE') {
+    if (status.status === 'STARTING') return 'LIVE — Topstep connected, loading history (not trading yet)'
+    if (status.status === 'RUNNING') return 'LIVE — trading your Topstep account'
+    if (status.status === 'PAUSED') return 'LIVE — paused, no new trades'
+  }
+  if (status.mode === 'SIM' && status.status !== 'STOPPED') return 'Simulation — no real orders'
+  return status.liveEnabled
+    ? 'Stopped — Topstep LIVE is enabled'
+    : 'Research mode — Topstep LIVE is off (live.enabled=false)'
+}
+
 function App() {
   const [activeTab, setActiveTab] = useState('overview')
   const [status, setStatus] = useState<any>(null)
 
   useEffect(() => {
+    // An unreachable engine must not keep showing its last known mode.
+    const onError = (err: unknown) => {
+      console.error('Failed to fetch status:', err)
+      setStatus(null)
+    }
     // Fetch initial status
     StatusService.getStatus()
       .then(data => setStatus(data))
-      .catch(err => console.error('Failed to fetch status:', err))
+      .catch(onError)
 
     // Poll status every 5 seconds
     const interval = setInterval(() => {
       StatusService.getStatus()
         .then(data => setStatus(data))
-        .catch(err => console.error('Failed to fetch status:', err))
+        .catch(onError)
     }, 5000)
 
     return () => clearInterval(interval)
@@ -47,9 +66,8 @@ function App() {
         )}
       </header>
 
-      {/* V6 Agent 05.6: the Java engine is a research / backtest lab. */}
       <div className="research-banner" role="status">
-        Research mode — live trading on TradingView
+        {bannerText(status)}
       </div>
 
       <nav className="tabs">
