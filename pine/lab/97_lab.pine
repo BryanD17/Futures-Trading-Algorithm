@@ -117,7 +117,7 @@ labK(int v) => v == 0 ? 1.0 : v == 1 ? 1.5 : v == 2 ? 2.0 : v == 3 ? 3.0 : v == 
 labT(float x) => str.tostring(math.round(x / TICK), "#")
 labClose(LabSig s) =>
     string o = s.head + "," + str.tostring(s.fill) + "," + labT(s.last)
-    for v = 0 to LV - 1
+    for v = 0 to s.fill < 0 ? 0 : LV - 1
         o += "," + labT(s.mfe.get(v)) + (s.dead.get(v) ? "" : "a") + "," + labT(s.bmfe.get(v)) + (s.bdead.get(v) ? "" : "a")
     o
 bool labEnd = etMin(time_close) >= 1000 and etMin(time_close) < 1080
@@ -181,7 +181,7 @@ if barstate.isconfirmed
             s.bmfe := array.new<float>(LV, 0.0)
             labOpen.push(s)
 varip bool labDone = false
-if barstate.islast and not labDone
+if (barstate.islastconfirmedhistory or barstate.islast) and not labDone
     labDone := true
     string buf0 = "LAB " + syminfo.ticker + " bars from " + str.format_time(fnFirstBarT, "yyyy-MM-dd") + " 1m from " + str.format_time(fnFirstLtfT, "yyyy-MM-dd") + " n=" + str.tostring(labOut.size())
     log.info(buf0)
