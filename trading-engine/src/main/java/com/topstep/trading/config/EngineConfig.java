@@ -274,6 +274,9 @@ public final class EngineConfig {
         k.add(key("follower.enabled", Type.BOOL, "false", "V7: copy leader fills to the relay accounts"));
         k.add(key("follower.dryRun", Type.BOOL, "true", "V7: log follower orders instead of sending them"));
         k.add(key("follower.maxContracts", Type.INT, "6", "V7: follower size cap per account"));
+        k.add(key("follower.profile", Type.STRING, "LUCID_FLEX_50K_FUNDED", "V7: Lucid plan of the follower accounts (config/lucid_profiles.yaml); its size cap applies"));
+        k.add(key("follower.maxAgeSeconds", Type.INT, "3", "V7: a leader fill older than this is not copied"));
+        k.add(key("follower.maxDriftTicks", Type.INT, "12", "V7: no copy when price moved further than this from the leader's fill"));
         k.add(secret("follower.url", "V7: relay endpoint"));
         k.add(secret("follower.key", "V7: relay key"));
         k.add(secret("follower.accounts", "V7: follower account names (csv)"));
