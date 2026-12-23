@@ -73,6 +73,23 @@ class NewsAdvisorTest {
         assertThat(s.reason()).contains("price reaction only");
     }
 
+    @Test
+    void aLaterSeparateReleaseHasItsOwnPauseAndReplacesTheBias() {
+        var a = advisor(HOT + DAY + ",10:00,ISM Services PMI,USD,HIGH,PMI_SURVEYS,52,50,51,\n");
+        feed(a, DAY + "T02:00", DAY + "T08:30", BASE);
+        feed(a, DAY + "T08:30", DAY + "T10:00", BASE - 20);
+        feed(a, DAY + "T10:00", DAY + "T10:30", BASE + 40);
+        assertThat(a.advise(trade(DAY + "T09:54:59", OrderSide.SELL)).skip()).isFalse();   // still the CPI bias
+        assertThat(a.advise(trade(DAY + "T09:55:00", OrderSide.SELL)).skip()).isTrue();
+        assertThat(a.advise(trade(DAY + "T10:10:00", OrderSide.SELL)).skip()).isTrue();
+        // 10:11 is inside the CPI window too, but the newer release decides: up 60 from 09:59
+        Advice l = a.advise(trade(DAY + "T10:11:00", OrderSide.BUY));
+        assertThat(l.skip()).isFalse();
+        assertThat(l.reason()).startsWith("ISM Services PMI:");
+        assertThat(l.features()).containsEntry("news.reactionTicks", 240.0).doesNotContainKey("news.surpriseSign");
+        assertThat(a.advise(trade(DAY + "T10:11:00", OrderSide.SELL)).skip()).isTrue();
+    }
+
     // ── result and reaction ──
 
     @Test

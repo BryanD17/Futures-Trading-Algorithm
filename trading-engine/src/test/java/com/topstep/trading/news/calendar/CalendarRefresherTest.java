@@ -156,6 +156,15 @@ class CalendarRefresherTest {
     }
 
     @Test
+    void anotherCountrysReleaseNeverAsksBls() throws IOException {
+        Files.writeString(dir.resolve(CalendarRefresher.WEEKLY_FILE), WEEKLY.replace("\"USD\",\"date\":\"2027-01-13", "\"CAD\",\"date\":\"2027-01-13"));
+        CalendarRefresher r = refresher(dir.resolve("c.csv"));
+        clock.set(Instant.parse("2027-01-13T13:31:00Z"));
+        r.tick();
+        assertThat(calls).isNotEmpty().doesNotContain(BlsActuals.URL);
+    }
+
+    @Test
     void ownerFileIsReadOnlyAndNeverGoesOnline() throws IOException {
         String csv = "date,time,name,currency,impact,category,forecast,actual,previous,unit\n"
                 + "2025-03-12,08:30,CPI m/m,USD,HIGH,INFLATION,0.3,0.2,0.5,%\n"

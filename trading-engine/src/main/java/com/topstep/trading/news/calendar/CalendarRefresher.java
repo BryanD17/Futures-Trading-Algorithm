@@ -3,6 +3,7 @@ package com.topstep.trading.news.calendar;
 import com.topstep.trading.event.EngineTelemetry;
 import com.topstep.trading.news.calendar.NewsCalendar.Entry;
 import com.topstep.trading.news.calendar.NewsCalendar.Feed;
+import com.topstep.trading.news.model.Currency;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,9 +28,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * All calendar I/O. Reads the files once at construction, then (only after
@@ -167,7 +170,9 @@ public final class CalendarRefresher {
         List<Entry> open = new ArrayList<>();
         if (weekly != null) {
             for (Entry e : weekly.entries()) {
-                if (e.event().hasForecast() && BlsActuals.supports(e.event().getName())
+                // USD only: the export lists "CPI m/m" and "Unemployment Rate" for other countries too
+                if (e.event().getCurrency() == Currency.USD
+                        && e.event().hasForecast() && BlsActuals.supports(e.event().getName())
                         && !actuals.containsKey(e.event().getId())
                         && !e.time().isAfter(now) && e.time().plus(ACTUALS_WINDOW).isAfter(now)) open.add(e);
             }
@@ -259,7 +264,17 @@ public final class CalendarRefresher {
                     .header("User-Agent", "futures-engine-calendar/1.0");
             if (body == null) b.GET();
             else b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
-            HttpResponse<String> r = client.send(b.build(), HttpResponse.BodyHandlers.ofString());
+            // The request timeout ends with the headers; this also bounds a body that stalls.
+            var pending = client.sendAsync(b.build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> r;
+            try {
+                r = pending.get(45, TimeUnit.SECONDS);
+            } catch (ExecutionException | TimeoutException e) {
+                pending.cancel(true);
+                Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+                throw new IOException(cause.getClass().getSimpleName() + " from " + URI.create(url).getHost()
+                        + (cause.getMessage() == null ? "" : ": " + cause.getMessage()), cause);
+            }
             if (r.statusCode() != 200) throw new IOException("HTTP " + r.statusCode() + " from " + URI.create(url).getHost());
             return r.body();
         };

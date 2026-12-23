@@ -1,7 +1,8 @@
 # V7 news advisor
 
 `advisor.news.mode=OFF|SHADOW|ACTIVE` (default OFF: no file read, no download). It can only skip a new entry;
-open trades keep their stop and target.
+open trades keep their stop and target. Restart the engine after changing the mode: the calendar is loaded at startup,
+so an engine started with OFF has none (it then passes every setup and reports the calendar as missing).
 
 ## Rule
 
@@ -46,7 +47,7 @@ Downloads run on a background thread, on the owner's computer, and start with th
 | Actuals for CPI, PPI, payrolls, unemployment | BLS Public Data API v1, no key | after a release that has a forecast, at most 20 queries a day |
 | Forecasts, and releases such as ISM, retail sales, JOLTS | weekly export file the owner downloads (below) | weekly, by hand |
 
-A failed download is retried after 5, 10, 20 ... minutes, at most 6 hours. The last good copy is kept in
+A download gets 45 seconds at most. A failed one is retried after 5, 10, 20 ... minutes, at most 6 hours. The last good copy is kept in
 `news.calendarFile` (default `~/topstep-trading/news_calendar.csv`) and trusted for 72 hours. The bundled file also
 holds the BLS dates through December 2027 as a fallback; the live calendar wins for the period it covers.
 
