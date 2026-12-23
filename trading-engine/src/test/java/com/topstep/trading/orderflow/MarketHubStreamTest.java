@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Talks only to a server on 127.0.0.1. */
 class MarketHubStreamTest {
-    private static final String TOKEN = "not-a-real-token.for+tests";
+    private static final String TOKEN = "fake+jwt";
     private static final Instant START = Instant.parse("2026-09-28T14:00:00Z");
     private static final Instant NOW = START.plusSeconds(700);
     private static final String MNQ = "CON.F.US.MNQ.Z26";
@@ -66,7 +66,7 @@ class MarketHubStreamTest {
         hub.close();
         root.detachAppender(appender);
         root.setLevel(level);
-        assertThat(logs).noneMatch(l -> l.contains("not-a-real-token") || l.contains("access_token"));
+        assertThat(logs).noneMatch(l -> l.contains("fake+jwt") || l.contains("fake%2Bjwt") || l.contains("fake2") || l.contains("fake3") || l.contains("access_token"));
     }
 
     private void start(MarketHubStream.Timing timing, Map<String, Callable<String>> contracts) {
@@ -100,7 +100,7 @@ class MarketHubStreamTest {
     void subscribesAndRoutesTradesByContract() throws Exception {
         start(FAST, Map.of("MNQ", () -> MNQ, "MES", () -> MES));
         var c = hub.next();
-        assertThat(c.requestLine).isEqualTo("GET /hubs/market?access_token=not-a-real-token.for%2Btests HTTP/1.1");
+        assertThat(c.requestLine).isEqualTo("GET /hubs/market?access_token=fake%2Bjwt HTTP/1.1");
         assertThat(c.accept(2)).allMatch(s -> s.contains("\"target\":\"SubscribeContractTrades\""))
                 .anyMatch(s -> s.contains("[\"" + MNQ + "\"]")).anyMatch(s -> s.contains("[\"" + MES + "\"]"));
         await("live", () -> stream.state() == LIVE);
@@ -140,11 +140,11 @@ class MarketHubStreamTest {
         c.accept(1);
         c.send(event(MNQ, trade(0, 5)));
         await("trade", () -> volume("MNQ") == 5);
-        token = "not-a-real-token.second";
+        token = "fake2";
         c.drop();
         var again = hub.next();
         assertThat(volume("MNQ")).isEqualTo(-1);
-        assertThat(again.requestLine).contains("token.second");
+        assertThat(again.requestLine).contains("=fake2 ");
         assertThat(again.accept(1)[0]).contains("SubscribeContractTrades");
         again.send(event(MNQ, trade(1, 3)));
         await("only new trades", () -> volume("MNQ") == 3);
@@ -185,8 +185,8 @@ class MarketHubStreamTest {
         c.accept(1);
         c.send("{\"type\":1,\"target\":\"GatewayLogout\",\"arguments\":[]}" + RS);
         assertThat(hub.quietFor(400)).isTrue();
-        token = "not-a-real-token.new";
-        assertThat(hub.next().requestLine).contains("token.new");
+        token = "fake3";
+        assertThat(hub.next().requestLine).contains("=fake3 ");
     }
 
     @Test
