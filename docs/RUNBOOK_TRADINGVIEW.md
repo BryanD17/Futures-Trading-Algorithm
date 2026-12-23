@@ -221,6 +221,9 @@ flipped or price closed beyond the range, 90 minutes passed (`cancel unfilled li
 profit halt hit, or a no-entry / flatten / blackout window starts within the next bar. A filled part keeps its own
 stop and target.
 
+V7 sets its own test costs: $0.50 per contract per side ($1 round trip, as in the V6 export) and 1 tick of slippage on market
+and stop fills. V6 had no slippage, so compare V7 modes with each other, not with an old V6 result.
+
 When you compare modes in the Strategy Tester, use the same dates and inputs, and look at the number of trades as well:
 limits get better prices but miss trades that never come back. The tester fills a limit as soon as price touches it; a
 real order waits in a queue, so real results will be somewhat worse. Turn on `selfTest` and check the label is green.

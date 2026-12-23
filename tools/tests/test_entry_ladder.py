@@ -32,7 +32,7 @@ class Arr(list):
     size = list.__len__
 
     def sum(self):
-        return sum(self)
+        return sum(self) if self else math.nan     # like Pine
 
 
 class PineMath:
@@ -97,7 +97,7 @@ def flush(out):
 
 def load():
     ns = {"math": PineMath, "na": lambda x: x != x, "arr_new": lambda n, v=None: Arr([v] * n), "float": float, "int": int}
-    code = translate(slurp(SRC, "78_ladder.pine"), {"ladderRound", "ladderLow", "ladderHigh", "ladderSplit", "ladderCheaper", "ladderPlan"})
+    code = translate(slurp(SRC, "78_ladder.pine"), {"ladderRound", "ladderLow", "ladderHigh", "ladderSplit", "ladderCheaper", "ladderPlan", "sumQty"})
     exec(compile(code, "78_ladder.pine", "exec"), ns)
     code = translate(slurp(SRC, "72_advisors.pine"), {"advisedQty"})
     exec(compile(code, "72_advisors.pine", "exec"), ns)
@@ -128,6 +128,12 @@ class LadderPortTest(unittest.TestCase):
     def test_split_table(self):
         for q, want in ((1, [1, 0, 0]), (2, [1, 1, 0]), (3, [1, 1, 1]), (4, [2, 1, 1]), (5, [2, 2, 1]), (6, [3, 2, 1])):
             self.assertEqual(self.pine["ladderSplit"](q, Arr([3, 2, 1])), want)
+
+    def test_a_plan_that_fits_nothing_has_size_zero(self):
+        px, qty = self.pine["ladderPlan"](1, 100.0, 99.0, 101.0, 98.0, 102.0, 50.0, 6, Arr([3, 2, 1]), 0.25, 0.5, 20.0)
+        self.assertEqual((px, self.pine["sumQty"](qty)), ([], 0))
+        self.assertFalse(qty.sum() < 1)     # the raw sum is na and slips through a size check
+        self.assertEqual(self.pine["sumQty"](Arr([3, 2, 1])), 6)
 
     def test_advised_quantity_only_reduces(self):
         f = self.pine["advisedQty"]

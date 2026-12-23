@@ -36,6 +36,10 @@ Rules (each prints PASS/FAIL with evidence):
   L12 compile-classes  the CE10182 / CE10235 classes of #184-#188: no function or method name defined twice
                        or named like a Pine built-in that is called on objects; no function body that ends in
                        an assignment; no `if c ? a : b` without parentheses
+  L13 empty-arrays     Pine loops count DOWN when the end is below the start, so `for i = 0 to n - 1` runs with
+                       i = 0, -1 on an empty array: such a loop needs an enclosing `if n > 0`, or the comment
+                       `// nonempty: <reason>`. And sum/min/max/avg of an empty array is na, which passes a
+                       `< 1` check: the call needs an enclosing `if <array>.size() > 0`
 
 Rules L4-L7 apply to every entry PRESENT: a dist with zero entries (Agent 03 not merged yet) passes
 them vacuously and says so. Python 3.9+ standard library only.
@@ -474,6 +478,31 @@ class Lint:
                                               else "0 order calls — vacuous PASS")
         self.add("L10 alert-message", not bad, detail)
 
+    # L13
+    def empty_arrays(self):
+        bad, n = [], 0
+        for i, ln in enumerate(self.masked.split("\n"), start=1):
+            m = re.match(r"^\s*for \w+ = (\d+) to (.+?) - (\d+)\s*$", ln)
+            if m:
+                n += 1
+                need = int(m.group(1)) + int(m.group(3))          # smallest length for a forward loop
+                if not re.search(r"// nonempty: \S", self.lines[i - 1]) and not self.guarded(i, m.group(2), need):
+                    bad.append("line {}: `{}` counts down when it is empty".format(i, ln.strip()))
+            for a in re.finditer(r"([A-Za-z_][\w.]*)\.(sum|min|max|avg)\(\)", ln):
+                n += 1
+                if not self.guarded(i, a.group(1) + ".size()", 1):
+                    bad.append("line {}: {} is na when the array is empty".format(i, a.group(0)))
+        self.add("L13 empty-arrays", not bad, "; ".join(bad) if bad else "{} loop(s) / array statistic(s) checked".format(n))
+
+    def guarded(self, line, expr, need):
+        for a in self.ancestors(line):
+            if not re.match(r"^((else )?if|while)\b", a) or re.search(r"(?<![\w.])or(?![\w.])", a):
+                continue
+            for op, v in re.findall(r"(?<![\w.])" + re.escape(expr) + r" (>=?) (\d+)", a):
+                if int(v) + (op == ">") >= need:
+                    return True
+        return False
+
     def run(self):
         self.single_strategy()
         self.version()
@@ -487,6 +516,7 @@ class Lint:
         self.alert_message()
         self.ladder_only()
         self.compile_classes()
+        self.empty_arrays()
         return all(ok for _, ok, _ in self.results)
 
 

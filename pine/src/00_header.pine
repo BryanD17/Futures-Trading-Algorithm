@@ -16,6 +16,9 @@
 //   margin_long/short       = 0     (v6 defaults to 100% margin: one MNQ (~$61k notional) exceeds the $50k
 //                                    initial_capital, so the emulator filled NOTHING -> 0 trades. Lucid sizing is
 //                                    enforced by 80_strategy caps, not by a cash-margin model.)
-strategy("LucidICT V7", shorttitle = "LucidICTv7", overlay = true, pyramiding = 3, close_entries_rule = "ANY", process_orders_on_close = true, calc_on_every_tick = false, calc_on_order_fills = false, initial_capital = 50000, currency = currency.USD, default_qty_type = strategy.fixed, default_qty_value = 1, margin_long = 0, margin_short = 0, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 100, max_bars_back = 500)
+//   costs                   = $0.50 per contract per side (= the $1 round trip in parity/tv_trades.csv) and 1 tick of
+//                                    slippage on market and stop fills. V6 had no slippage and left the commission
+//                                    to the Properties tab, so V7 results are not directly comparable with V6 runs.
+strategy("LucidICT V7", shorttitle = "LucidICTv7", overlay = true, pyramiding = 3, close_entries_rule = "ANY", process_orders_on_close = true, calc_on_every_tick = false, calc_on_order_fills = false, commission_type = strategy.commission.cash_per_contract, commission_value = 0.5, slippage = 1, initial_capital = 50000, currency = currency.USD, default_qty_type = strategy.fixed, default_qty_value = 1, margin_long = 0, margin_short = 0, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 100, max_bars_back = 500)
 // Build identity (tools/pine_build.py replaces the next line with: const string BUILD_ID = "<src sha256[:16]>")
 // @@BUILD_ID@@

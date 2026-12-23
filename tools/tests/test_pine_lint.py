@@ -168,6 +168,16 @@ class LintTest(unittest.TestCase):
                     "if a ? b : c\n    x = 1\n"):
             self.assertFalse(rules(HEAD + bad)[1]["L12"][0], bad)
 
+    def test_empty_array_loops_and_sums(self):
+        """BUILD 5d21b48d1198a52a died on TradingView: 0 to size-1 counts down, and sum() of nothing is na."""
+        loop = "for i = 0 to a.size() - 1\n"
+        for good in ("if a.size() > 0\n    " + loop, "if go and a.size() >= 1\n    " + loop, "for i = 0 to n - 1 // nonempty: n is 3\n",
+                     "if a.size() > 0\n    s = a.sum()\n", "for i = 0 to 2\n"):
+            self.assertTrue(rules(HEAD + good)[1]["L13"][0], good)
+        for bad in (loop, "if b.size() > 0\n    " + loop, "if go or a.size() > 0\n    " + loop, "if a.size() > 0\n    for i = 1 to a.size() - 1\n",
+                    "s = a.sum()\n", "for i = 0 to a.size() - 1 // nonempty:\n"):
+            self.assertFalse(rules(HEAD + bad)[1]["L13"][0], bad)
+
     def test_every_tuple_element_needs_the_offset(self):
         call = "[a, b] = request.security(syminfo.tickerid, \"D\", [close[1], {}], lookahead = barmerge.lookahead_on)\n"
         self.assertTrue(rules(HEAD + call.format("ta.ema(close, 20)[1]"))[1]["L3"][0])

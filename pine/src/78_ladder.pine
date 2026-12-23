@@ -60,6 +60,13 @@ ladderSplit(int quantity, array<int> weights) =>
             used += 1
     q
 
+// Pine: the sum of an EMPTY array is na, and `na < 1` is false, so a raw sum() slips through a size check
+sumQty(array<int> a) =>
+    int s = 0
+    if a.size() > 0
+        s := a.sum()
+    s
+
 // one contract left and rung 0 is too expensive: the first rung that fits, else none
 ladderCheaper(array<int> qty, array<float> px, float stop, float tick, float tickValue, float budget) =>
     array<int> q = array.new<int>(3, 0)
