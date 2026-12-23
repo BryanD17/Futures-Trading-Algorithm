@@ -4,7 +4,6 @@ import com.topstep.trading.advice.Advice;
 import com.topstep.trading.advice.AdvisorChain;
 import com.topstep.trading.advice.SetupSnapshot;
 import com.topstep.trading.advice.SignalAdvisor;
-import com.topstep.trading.event.StrategySignalEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -201,20 +200,41 @@ class V7BacktestTest {
         }).toList();
     }
 
+    /** The training allow-list of tools/train_model.py (package 08), without setup.* which both sides derive themselves. */
+    private static final List<String> MODEL_INPUTS = List.of(
+            "core.raidScore", "core.tier", "core.rrT1", "core.stopTicks", "core.rangeTicks", "core.atr",
+            "core.primeKillzone", "core.smt", "core.session", "core.hourEt", "core.minutesSinceSweep",
+            "news.minutesToNext", "news.minutesSinceLast", "news.agreement",
+            "trend.withTrade", "trend.distancePct",
+            "orderflow.divergence", "orderflow.absorption", "orderflow.volume",
+            "gex.netSign", "gex.distToFlipPct", "gex.callWallTicks", "gex.putWallTicks", "gex.entryAtWall");
+
+    /** Every advisor of the live chain, each on a history file. The numbers in the files are made up: this checks names and plumbing. */
     @Test
-    void theSnapshotOfPackage02IsUsedWhenTheSignalCarriesOne() {
-        SetupSnapshot mine = new SetupSnapshot("MNQ", com.topstep.trading.domain.OrderSide.BUY, Instant.EPOCH, 1, 0, 2, 3, 1, 1, 1, 1, 1, Map.of());
-        assertThat(SetupAdapter.snapshot(new WithSnapshot(mine), null, Instant.EPOCH, 1, 0.25)).isSameAs(mine);
-    }
-
-    public static final class WithSnapshot extends StrategySignalEvent {
-        private final SetupSnapshot s;
-
-        WithSnapshot(SetupSnapshot s) {
-            super(SignalType.LONG_ENTRY, "MNQ", com.topstep.trading.domain.OrderSide.BUY, 1, 0, 3, "");
-            this.s = s;
+    void everyAdvisorRunsOnHistoryAndSetupsCsvCarriesTheLiveFeatureNames() throws IOException {
+        Path news = Files.writeString(dir.resolve("news.csv"), "date,time,name,currency,impact,category,forecast,actual,previous,unit\n"
+                + "2026-09-21,08:30,Consumer Price Index,USD,HIGH,INFLATION,0.3,0.5,0.2,%\n"
+                + "2026-09-25,10:00,Consumer Price Index,USD,HIGH,INFLATION,0.3,0.2,0.2,%\n"
+                + "2026-09-30,08:30,Producer Price Index,USD,HIGH,INFLATION,0.3,,0.2,%\n");
+        Path gex = Files.writeString(dir.resolve("gex.csv"), "asOf,underlying,spot,futuresPrice,netGex,callWall,putWall,flip\n"
+                + "2026-09-25T13:00:00Z,NDX,30800,30800,1000000,31000,30700,30750\n");
+        StringBuilder t = new StringBuilder("ts_event,instrument_id,action,side,price,size\n");
+        for (int i = 0; i < 1800; i++) t.append(Instant.parse("2026-09-25T15:10:00Z").plusSeconds(i)).append(",1,T,").append(i % 3 == 0 ? 'A' : 'B').append(",30840.25,1\n");
+        Path trades = Files.writeString(dir.resolve("trades.csv"), t);
+        Map<String, String> keys = Map.of("news.calendarFile", news.toString(), "gex.file", gex.toString(), "trend.emaDays", "2");
+        keys.forEach(System::setProperty);
+        try {
+            String on = "news=SHADOW,trend=SHADOW,orderflow=SHADOW,gex=SHADOW";
+            String[] args = {"--advisors", on, "--trades", trades.toString()};
+            V7Backtest.Run r = run(V7Backtest.chain(List.of(SignalReplay.Scenario.parse(on))), args);
+            String header = r.report().setups().lines().findFirst().orElseThrow();
+            assertThat(header.split(",")).containsAll(MODEL_INPUTS);
+            Setup s = r.replay().setups().get(4);   // 2026-09-25 15:33 UTC, inside every file
+            assertThat(s.advice.values().iterator().next().features().keySet()).containsAll(MODEL_INPUTS);
+            assertThat(r.replay().setups()).extracting(V7BacktestTest::key)
+                    .isEqualTo(run(NONE).replay().setups().stream().map(V7BacktestTest::key).toList());
+        } finally {
+            keys.keySet().forEach(System::clearProperty);
         }
-
-        public SetupSnapshot getSnapshot() { return s; }
     }
 }

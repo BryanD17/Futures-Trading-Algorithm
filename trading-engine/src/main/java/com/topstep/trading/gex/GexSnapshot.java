@@ -34,6 +34,9 @@ public record GexSnapshot(Instant asOf, String underlying, double spot, double f
 
     private static double levelOrNaN(double v) { return v > 0 && Double.isFinite(v) ? v : Double.NaN; }
 
+    /** Gold has no gamma source here. */
+    public static boolean covers(String future) { return FUTURE_OF.containsValue(future); }
+
     /** The future these levels are for: NDX to MNQ, SPX to MES. */
     public String future() { return FUTURE_OF.get(underlying); }
 

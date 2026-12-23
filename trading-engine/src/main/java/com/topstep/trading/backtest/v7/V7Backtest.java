@@ -7,6 +7,7 @@ import com.topstep.trading.advice.Advisors;
 import com.topstep.trading.backtest.BacktestCosts;
 import com.topstep.trading.config.EngineConfig;
 import com.topstep.trading.domain.ContractSpecs;
+import com.topstep.trading.orderflow.DatabentoTradesCsv;
 import com.topstep.trading.strategy.stdvote.ScalpConfig;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +37,8 @@ public final class V7Backtest {
             --out DIR           output folder (default data/backtest_v7)
             --symbol MNQ|MES    which one is traded; the other is the SMT feed (default MNQ)
             --advisors LIST     e.g. news=ACTIVE,gex=SHADOW ; repeat for more scenarios
+            --trades PATH       Databento trades CSV (plain or .gz) of the traded symbol, for the orderflow advisor
+            --trades-symbol S   its symbol column value, needed when the file holds more than one instrument
             --exits LIST        LIVE,T1 (default both)
             --account NAME      TOPSTEP_50K (default) or LUCID_FLEX_50K_EVAL
             --contracts N       size cap for every variant (default entry.ladder.maxContracts)
@@ -46,13 +49,14 @@ public final class V7Backtest {
             """;
 
     record Options(Path mnq, Path mes, Path out, String symbol, List<SignalReplay.Scenario> scenarios, List<FillModel.Exit> exits,
-                   String account, int contracts, int maxTradesPerDay, FillModel.Params fill, int warmupDays, int priorTrials) {
+                   String account, int contracts, int maxTradesPerDay, FillModel.Params fill, int warmupDays, int priorTrials,
+                   Path trades, String tradesSymbol) {
 
         static Options parse(String... args) {
             Map<String, String> one = new LinkedHashMap<>();
             List<SignalReplay.Scenario> scenarios = new ArrayList<>();
             List<String> known = List.of("--mnq", "--mes", "--out", "--symbol", "--exits", "--account", "--contracts",
-                    "--max-trades-day", "--through-ticks", "--warmup-days", "--prior-trials");
+                    "--max-trades-day", "--through-ticks", "--warmup-days", "--prior-trials", "--trades", "--trades-symbol");
             for (int i = 0; i < args.length; i += 2) {
                 if (i + 1 == args.length) throw new IllegalArgumentException(args[i] + " needs a value");
                 if (args[i].equals("--advisors")) scenarios.add(SignalReplay.Scenario.parse(args[i + 1]));
@@ -76,7 +80,8 @@ public final class V7Backtest {
             return new Options(Path.of(one.get("--mnq")), Path.of(one.get("--mes")), Path.of(one.getOrDefault("--out", "data/backtest_v7")),
                     symbol, List.copyOf(scenarios), exits, one.getOrDefault("--account", "TOPSTEP_50K"),
                     number(one, "--contracts", cfg.getInt("entry.ladder.maxContracts", 6), 1), number(one, "--max-trades-day", 3, 1),
-                    fill, number(one, "--warmup-days", 30, 0), number(one, "--prior-trials", 0, 0));
+                    fill, number(one, "--warmup-days", 30, 0), number(one, "--prior-trials", 0, 0),
+                    one.containsKey("--trades") ? Path.of(one.get("--trades")) : null, one.get("--trades-symbol"));
         }
 
         private static int number(Map<String, String> one, String name, int def, int min) {
@@ -123,7 +128,7 @@ public final class V7Backtest {
      * Some advisors load their data file when they are built, and only if their mode is not OFF (GexAdvisor).
      * So the chain is built with every advisor a scenario names switched to SHADOW; the modes are put back at once.
      */
-    private static AdvisorChain chain(List<SignalReplay.Scenario> scenarios) {
+    static AdvisorChain chain(List<SignalReplay.Scenario> scenarios) {
         Map<String, String> before = new LinkedHashMap<>();
         for (SignalReplay.Scenario s : scenarios) {
             for (String name : s.modes().keySet()) {
@@ -147,8 +152,10 @@ public final class V7Backtest {
         BarSeries mes = BarSeries.build("MES", BarFiles.load(opt.mes(), "MES"));
         BarSeries bars = opt.symbol().equals("MNQ") ? mnq : mes;
         BarSeries smt = bars == mnq ? mes : mnq;
-        SignalReplay.Result replay = isolated(() ->
-                new SignalReplay(bars, smt, opt.warmupDays(), opt.fill().ttlMinutes(), chain, opt.scenarios()).run());
+        SignalReplay.Result replay;
+        try (DatabentoTradesCsv trades = opt.trades() == null ? null : DatabentoTradesCsv.open(opt.trades(), opt.tradesSymbol(), null)) {
+            replay = isolated(() -> new SignalReplay(bars, smt, opt.warmupDays(), opt.fill().ttlMinutes(), chain, opt.scenarios(), trades).run());
+        }
         AccountSim.Rules rules = new AccountSim.Rules(AccountSim.Account.of(opt.account()), ScalpConfig.activeRiskLimits().getRiskPerTrade(),
                 opt.contracts(), opt.maxTradesPerDay(), new BacktestCosts(ContractSpecs.tickValue(bars.root)).getCommissionPerSide());
         AccountSim sim = new AccountSim(bars, new FillModel(bars, opt.fill()), rules);

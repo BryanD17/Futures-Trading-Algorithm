@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
@@ -113,16 +114,11 @@ public final class NewsAdvisor implements SignalAdvisor {
         if (next != null) f.put("news.minutesToNext", minutes(t, next.time()));
         if (last >= 0) f.put("news.minutesSinceLast", minutes(events.get(last).time(), t));
 
-        Duration before = setting("news.pauseBeforeMinutes", 5);
-        Duration after = setting("news.pauseAfterMinutes", 10);
-        if (next != null && !t.isBefore(next.time().minus(before))) {
-            return Advice.skip(name(), next.event().getName() + " at " + et(next.time()) + ", pause before release", f);
-        }
+        String pause = pause(events, t);
+        if (pause != null) return Advice.skip(name(), pause, f);
         if (last < 0) return pass("no release yet", view, f);
         Instant lastTime = events.get(last).time();
-        if (!t.isAfter(lastTime.plus(after))) {
-            return Advice.skip(name(), events.get(last).event().getName() + " at " + et(lastTime) + ", pause after release", f);
-        }
+        Duration after = setting("news.pauseAfterMinutes", 10);
         if (!t.isBefore(lastTime.plus(setting("news.biasMaxMinutes", 120)))) return pass("no recent release", view, f);
 
         List<Entry> group = new ArrayList<>();
@@ -131,6 +127,41 @@ public final class NewsAdvisor implements SignalAdvisor {
             group.add(0, events.get(i));
         }
         return afterRelease(setup, group, lastTime.plus(after), view, f);
+    }
+
+    /** Resting entries must not fill inside the pause either. No usable calendar blocks nothing. */
+    @Override
+    public String entryBlock(Instant now) {
+        NewsCalendar.View view = calendar.get().at(now);
+        return view.usable() ? pause(view.highImpactUsd(), now) : null;
+    }
+
+    @Override
+    public String dataStatus(Instant now, Collection<String> symbols) {
+        NewsCalendar.View view = calendar.get().at(now);
+        if (!view.usable()) return "MISSING: no news calendar covers " + now.atZone(NewsCalendar.ET).toLocalDate() + ", no pause will happen";
+        String next = view.highImpactUsd().stream().filter(e -> e.time().isAfter(now)).findFirst()
+                .map(e -> "next: " + e.event().getName() + " " + e.time().atZone(NewsCalendar.ET).toLocalDate() + " " + et(e.time()))
+                .orElse("no later release in it");
+        boolean forecasts = view.highImpactUsd().stream().anyMatch(e -> e.event().hasForecast());
+        return "calendar loaded, " + next + (forecasts ? "" : "; no forecasts (price reaction alone decides)")
+                + (view.warning().isEmpty() ? "" : "; WARNING " + view.warning());
+    }
+
+    /** The release whose pause holds {@code t}, both ends included, or null. */
+    private static String pause(List<Entry> events, Instant t) {
+        Duration before = setting("news.pauseBeforeMinutes", 5);
+        Duration after = setting("news.pauseAfterMinutes", 10);
+        Entry last = null;
+        for (Entry e : events) {   // ascending
+            if (e.time().isAfter(t)) {
+                if (!t.isBefore(e.time().minus(before))) return e.event().getName() + " at " + et(e.time()) + ", pause before release";
+                break;
+            }
+            last = e;
+        }
+        return last != null && !t.isAfter(last.time().plus(after))
+                ? last.event().getName() + " at " + et(last.time()) + ", pause after release" : null;
     }
 
     private Advice afterRelease(SetupSnapshot setup, List<Entry> group, Instant pauseEnd,

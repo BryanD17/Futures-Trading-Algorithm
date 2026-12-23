@@ -98,9 +98,13 @@ opens market data: a second copy of the engine, a script, a third-party tool. Th
 `no or stale order flow`. Trading goes on without the order-flow layer. To fix it, close the other program and restart
 the engine.
 
-**Wiring.** The engine has to call `MarketHubStream.startIfEnabled(token, contracts)` once it is logged in, and close
-the result on shutdown. That call belongs to the runner (packages 01/02) and is not part of this package; until it
-exists, no connection is opened and the advisor passes every setup with `no or stale order flow`.
+**Wiring.** `LiveEngineRunner` starts the stream after the history has loaded, for the traded symbols, unless the mode is
+`OFF`, and closes it on shutdown. It uses the engine's session token, which the engine renews every 30 minutes; if the server
+refuses or revokes that token, the stream logs in again once per attempt. A failing stream changes nothing but the advisor,
+which then passes every setup with `no or stale order flow`.
+
+**Age of the reading.** `decisionTime` is the OPEN of the deciding 1-minute bar, so the reading ends about a minute or more
+before the order is sent, live and in the backtest alike.
 
 The token is part of the URL. No URL or exception text is logged. Never run the engine with
 `-Djdk.httpclient.HttpClient.log` set: that JDK switch prints request URLs.

@@ -11,6 +11,8 @@ import com.topstep.trading.event.EventBus;
 import com.topstep.trading.event.StrategySignalEvent;
 import com.topstep.trading.execution.ExecutionEngine;
 import com.topstep.trading.execution.BracketOrderManager;
+import com.topstep.trading.follower.LeaderEvents;
+import com.topstep.trading.follower.LucidFollower;
 import com.topstep.trading.journal.TradeJournalService;
 import com.topstep.trading.lifecycle.AccountLifecycle;
 import com.topstep.trading.lifecycle.RiskZone;
@@ -180,7 +182,7 @@ public class LiveEngineRunner {
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
 
     // Trade journal service for session summary and persistence
-    private final TradeJournalService journalService = new TradeJournalService();
+    private final TradeJournalService journalService;
 
     // EXPRESS Funded Account flag - these accounts start at $0 balance (not $50K)
     // Balance represents P&L accumulated since account creation
@@ -243,6 +245,8 @@ public class LiveEngineRunner {
         this.credentials = credentials;
         this.clock = clock;
         this.orderStore = orderStore;
+        this.journalService = injected == null ? new TradeJournalService()
+                : new TradeJournalService(orderStore.resolveSibling("trade_journal.json"));
         String account = credentials == null ? "TEST" : credentials.accountId;
 
         // Express Funded Accounts start at $0
@@ -283,7 +287,7 @@ public class LiveEngineRunner {
             this.bracketManager.setEventBus(eventBus); // AGENT-05: protective failures -> telemetry
             // AGENT-05.13: the bracket funnel lives in LiveBracketListener (unit tested).
             this.bracketManager.setListener(new LiveBracketListener(accountState, executionEngine, eventBus,
-                    this::notifyPositionClosed));
+                    this::notifyPositionClosed, () -> follower));
             // AGENT-05.11: the stop protects the POSITION's size, never a
             // bookkeeping counter (LIVE 2026-09-29: qty 0 after a partial).
             this.bracketManager.setPositionQuantityProvider(sym -> {
@@ -580,6 +584,9 @@ public class LiveEngineRunner {
                 System.out.println("✓ Account balance synced: $" + String.format("%.2f", liveBalance));
             }
 
+            // V7: only now, for an account that was accepted. NONE (nothing is built) while follower.enabled=false.
+            if (follower == LeaderEvents.NONE) follower = LucidFollower.fromConfig();
+
             // Start the EventBus to process trading signals
             eventBus.start();
             System.out.println("✓ EventBus started");
@@ -596,6 +603,7 @@ public class LiveEngineRunner {
                     System.err.println("❌ ERROR startup broker reconciliation failed: " + e.getMessage()
                             + " — periodic reconciliation will retry");
                 }
+                syncFollower();
             }
 
             // Register with facade
@@ -669,6 +677,8 @@ public class LiveEngineRunner {
             // live candle, or after warmup.timeoutSeconds with a WARN naming
             // the missing symbol.
             entryPlanner.seedDaily(required);
+            startOrderFlow();
+            printBootSummary();
             warmup.beginLive();
             warmupCompletedAt = Instant.now();
             warmupComplete = true;
@@ -705,6 +715,7 @@ public class LiveEngineRunner {
                 scheduler.scheduleAtFixedRate(() -> {
                     try {
                         bracketManager.reconcileWithBroker();
+                        syncFollower();
                     } catch (Exception e) {
                         com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.reconcileBrackets", e);
                         System.err.println("❌ ERROR bracket reconciliation failed: " + e.getMessage());
@@ -745,7 +756,9 @@ public class LiveEngineRunner {
                 // stop() is a no-op before running: release the threads here.
                 scheduler.shutdownNow();
                 eventBus.stop();
+                stopOrderFlow();
                 connector.disconnect();
+                follower.shutdown();
             }
             startFailure = e.getMessage() != null ? e.getMessage() : e.toString();
             starting.set(false);
@@ -830,6 +843,7 @@ public class LiveEngineRunner {
             double tickSize = InstrumentCharacteristics.getProfile(symbol).getTickSize();
             // AGENT-05.14: last price = side reference for adopted stops.
             bracketManager.onLastPrice(symbol, candle.getClose());
+            follower.onPrice(symbol, candle.getClose(), candle.getTimestamp().plusSeconds(60));   // stamped at its open
             ladders().onCandle(candle);
             bracketManager.checkPriceBreakevenTrigger(symbol, candle.getClose(), tickSize);
         }
@@ -869,6 +883,62 @@ public class LiveEngineRunner {
         publishSignalDecision(signal, why);
         eventBus.publish(new com.topstep.trading.event.PositionClosedEvent(
                 signal.getSymbol(), 0.0, false, Instant.now()));
+    }
+
+    // ── V7: follower, order flow, boot summary ──────────────────────────
+    /** Hears of confirmed fills only. {@link LeaderEvents#NONE} unless {@code follower.enabled=true}. */
+    private volatile LeaderEvents follower = LeaderEvents.NONE;
+    private volatile boolean followerSynced;
+    private volatile AutoCloseable orderFlow = () -> { };
+
+    void setFollowerForTest(LeaderEvents f) { this.follower = f; }
+
+    /** Tell the follower what the BROKER holds. Until that worked once it copies nothing; retried with each reconciliation. */
+    private void syncFollower() {
+        if (followerSynced || follower == LeaderEvents.NONE || !(connector instanceof BracketBroker broker)) return;
+        try {
+            BracketBroker.BrokerSnapshot snap = broker.fetchBrokerSnapshot();
+            if (snap == null) return;
+            Map<String, Integer> signed = new java.util.HashMap<>();
+            snap.positions.forEach(p -> signed.merge(p.symbol, p.isLong ? p.size : -p.size, Integer::sum));
+            follower.onLeaderSynced(signed);
+            followerSynced = true;
+        } catch (Exception e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.syncFollower", e);
+        }
+    }
+
+    /** An entry filled in one go (no ladder): copy it once its bracket exists with a stop. */
+    private void followPlainEntry(String symbol, int quantity, double fillPrice) {
+        BracketOrderManager.BracketOrder b = bracketManager == null ? null : bracketManager.getBracket(symbol);
+        if (b == null || b.canceled || b.stopOrderId == null) return;
+        follower.onFill(symbol, b.isLong(), quantity, b.totalQuantity, fillPrice, b.stopPrice, b.firstTarget(), Instant.now());
+    }
+
+    /** Never fails the start: without the stream the order-flow advisor passes every setup. */
+    private void startOrderFlow() {
+        if (!(connector instanceof TopstepConnector topstep)) return;
+        try {
+            orderFlow = topstep.startOrderFlow(stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : subscribedSymbols);
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.startOrderFlow", e.getClass().getSimpleName());
+        }
+    }
+
+    private void stopOrderFlow() {
+        try {
+            orderFlow.close();
+        } catch (Exception e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.stopOrderFlow", e.getClass().getSimpleName());
+        }
+    }
+
+    private void printBootSummary() {
+        System.out.println(BootSummary.of(
+                connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(), entryPlanner.settings(),
+                entryPlanner.advisors().status(clock.instant(),
+                        stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : List.of(DEFAULT_SYMBOL)),
+                follower != LeaderEvents.NONE));
     }
 
     // ── V7: advisors + entry ladder ─────────────────────────────────────
@@ -1301,6 +1371,7 @@ public class LiveEngineRunner {
             // This provides protection even if the bot crashes
             if (signal != null && connector instanceof BracketBroker) {
                 submitProtectiveOrders(signal, fillQty, effectiveFill, orderId);
+                followPlainEntry(order.getSymbol(), fillQty, effectiveFill);
             }
         }
 
@@ -1579,8 +1650,9 @@ public class LiveEngineRunner {
             return;
         }
 
-        LocalTime now = LocalTime.now(CT_ZONE);
-        DayOfWeek day = LocalDate.now(CT_ZONE).getDayOfWeek();
+        ZonedDateTime ct = clock.instant().atZone(CT_ZONE);
+        LocalTime now = ct.toLocalTime();
+        DayOfWeek day = ct.getDayOfWeek();
 
         // Only check on trading days
         if (day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY) {
@@ -1742,7 +1814,7 @@ public class LiveEngineRunner {
             return;
         }
 
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         Duration timeoutDuration = Duration.ofMinutes(ORDER_TIMEOUT_MINUTES);
 
         // Check current killzone phase
@@ -1755,6 +1827,8 @@ public class LiveEngineRunner {
         if (activeOrders.isEmpty()) {
             return;
         }
+
+        String blocked = entryPlanner.advisors().entryBlock(now);   // V7 news pause; ladders are asked more often, in poll()
 
         // Collect orders to cancel (avoid concurrent modification)
         List<Order> ordersToCancel = new ArrayList<>();
@@ -1773,6 +1847,9 @@ public class LiveEngineRunner {
             // Check timeout (90 minutes)
             if (orderAge.compareTo(timeoutDuration) > 0) {
                 cancelReason = "TIMEOUT: Order age " + orderAge.toMinutes() + " min > " + ORDER_TIMEOUT_MINUTES + " min limit";
+            }
+            else if (blocked != null) {
+                cancelReason = blocked;
             }
             // Check killzone closing
             else if (isKillzoneClosing) {
@@ -1846,6 +1923,7 @@ public class LiveEngineRunner {
         System.out.println("!".repeat(60));
 
         killSwitchActive.set(true);
+        follower.onKillSwitch(reason);
         cancelPendingOrders();   // a resting entry must not fill after the kill switch
         flattenAllPositions("Kill switch: " + reason);
 
@@ -1858,6 +1936,7 @@ public class LiveEngineRunner {
      * duplicate exits or orphaned orders.
      */
     public void flattenAllPositions(String reason) {
+        follower.onFlattenAll(reason);
         var lm = ladders();
         if (lm == null) {
             flattenOpenPositions(reason);
@@ -1867,6 +1946,7 @@ public class LiveEngineRunner {
         synchronized (lm.lock()) {
             lm.beforeFlatten("flatten: " + reason);
             flattenOpenPositions(reason);
+            follower.onFlattenAll(reason);   // again: a fill may have been reported while this waited for the lock
         }
     }
 
@@ -2035,6 +2115,7 @@ public class LiveEngineRunner {
         System.out.println("  Please review the cause before continuing trading.");
 
         killSwitchActive.set(false);
+        follower.onKillSwitchReset();
         System.out.println("  Kill switch reset. Trading can resume.");
     }
 
@@ -2090,11 +2171,15 @@ public class LiveEngineRunner {
         }
 
         // Disconnect from market
+        stopOrderFlow();
         connector.disconnect();
 
         // Print and persist the session journal
         List<Trade> sessionTrades = executionEngine.getCompletedTrades();
         journalService.onSessionEnd(sessionTrades);
+
+        // V7: last, because it waits up to 20 s for its own exits.
+        follower.shutdown();
 
         // Print final stats
         printFinalStats();

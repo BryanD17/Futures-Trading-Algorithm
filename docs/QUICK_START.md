@@ -1,20 +1,11 @@
 # Quick Start — Futures Trading Algorithm (Java lab) — V6
 
-> **V7 (2026-12-22): Topstep LIVE is back**, off by default: `docs/v7/TOPSTEP_SETUP.md`. It replaces every
-> statement below that LIVE is removed or answers 410.
+> **To trade your Topstep practice account: `docs/v7/START_HERE.md`.** To trade through TradingView:
+> `docs/RUNBOOK_TRADINGVIEW.md`. This guide is for building and running the Java engine and its research tools.
 >
-> **V6 (2026-11-05): live trading moved to TradingView.** Topstep access was revoked; the Java engine is now
-> the **research lab and parity oracle**, not the trader. What that means for this guide:
-> - **BACKTEST / SIM** sections below still apply (defaults now use the `LUCID_FLEX_50K_EVAL` profile from
->   `config/lucid_profiles.yaml`; the Topstep envelope numbers quoted in older sections are historical).
-> - **LIVE mode is removed**: `LIVE` prints "Topstep removed in V6 — live trading runs on TradingView (see
->   RUNBOOK_TRADINGVIEW.md)" and exits; `POST /api/control/start?mode=LIVE`, `killswitch`, `flatten` return 410.
->   The dashboard banner reads "Research mode — live trading on TradingView".
-> - **To trade:** `docs/RUNBOOK_TRADINGVIEW.md` (setup, daily checklist, kill switch, incidents, go-live
->   ladder). Pine build/lint: `README.md` → "Building the Pine file". Parity: `tools/run_parity.sh`.
-> - Where the lab fits: the real-tape harnesses here (`FunnelAutopsyHarness`, `GoldenSignalExport`) are what
->   proves the Pine port takes the same trades — `docs/v6/GOLDEN_SIGNALS.md`, `PARITY_REPORT.md`.
-> Everything mentioning Topstep, TopstepX, ProjectX or `~/.topstep/credentials.properties` is **historical**.
+> - **BACKTEST / SIM** use the `LUCID_FLEX_50K_EVAL` profile from `config/lucid_profiles.yaml` by default.
+> - **LIVE** is off until `live.enabled=true`; it then uses the Topstep $50K limits.
+> - Pine build and lint: `README.md`, "Building the Pine file". Parity: `tools/run_parity.sh`, `docs/v6/GOLDEN_SIGNALS.md`.
 
 This guide assumes you have cloned the repo and want to build, run, and
 work with the new STDV+OTE refactor (v2.0).

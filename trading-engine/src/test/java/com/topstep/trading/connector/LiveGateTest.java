@@ -116,6 +116,13 @@ class LiveGateTest {
     }
 
     @Test
+    @DisplayName("the trade stream uses the realtime host that belongs to the API host")
+    void marketHubUrl() {
+        assertThat(TopstepConnector.marketHubUrl("https://api.topstepx.com/api")).isEqualTo("https://rtc.topstepx.com/hubs/market");
+        assertThat(TopstepConnector.marketHubUrl("http://127.0.0.1:8080/api")).isEqualTo("http://127.0.0.1:8080/hubs/market");
+    }
+
+    @Test
     @DisplayName("canTrade missing or false is refused; a real-money refusal names the Topstep rule")
     void canTradeAndRealMoneyMessage() {
         account("{\"id\":7,\"name\":\"PRAC-1\",\"simulated\":true}");

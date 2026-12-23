@@ -201,6 +201,12 @@ public class BracketOrderManager {
             this.tier = tier != null ? tier : TradeTier.TIER_1;
         }
 
+        /** The price at which the first contracts are meant to leave. */
+        public double firstTarget() {
+            if (ladder != null) return ladder.t1();
+            return takeProfitLevels.isEmpty() ? takeProfitPrice : takeProfitLevels.get(0).price;
+        }
+
         public boolean isLong() {
             return entrySide == OrderSide.BUY;
         }

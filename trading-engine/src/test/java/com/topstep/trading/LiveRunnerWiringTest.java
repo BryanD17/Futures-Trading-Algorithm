@@ -110,6 +110,15 @@ class LiveRunnerWiringTest {
 
     @Test void flagsOffSendsOneLimitAndTheTierBracket() {
         open(false);
+        List<String> follower = new CopyOnWriteArrayList<>();
+        runner.setFollowerForTest(new com.topstep.trading.follower.LeaderEvents() {
+            @Override public void onFill(String s, boolean isLong, int q, int net, double px, double stop, double target, Instant at) {
+                follower.add("FILL " + q + "/" + net + " @ " + px + " stop " + stop + " target " + target);
+            }
+            @Override public void onReduced(String s, int net) { follower.add("REDUCED " + net); }
+            @Override public void onStopChanged(String s, double stop) { follower.add("STOP " + stop); }
+            @Override public void onClosed(String s, String why) { follower.add("CLOSED " + why); }
+        });
         signal(5);
         assertThat(broker.ops).containsExactly("PLACE 100 BUY LIMIT 5 @ 30000.0");
         trade(30000);
@@ -122,5 +131,7 @@ class LiveRunnerWiringTest {
         assertThat(broker.position).isEqualTo(2);
         assertThat(broker.book.values().stream().filter(r -> r.type == BracketBroker.ORDER_TYPE_STOP).findFirst().orElseThrow().price)
                 .isEqualTo(30000.5);
+        trade(30000.5);
+        assertThat(follower).containsExactly("FILL 5/5 @ 30000.0 stop 29985.0 target 30015.0", "REDUCED 2", "STOP 30000.5", "CLOSED stop");
     }
 }

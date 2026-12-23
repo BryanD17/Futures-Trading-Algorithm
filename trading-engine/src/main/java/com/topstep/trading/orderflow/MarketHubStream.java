@@ -46,9 +46,6 @@ import java.util.function.Function;
  */
 public final class MarketHubStream implements AutoCloseable {
 
-    /** https://gateway.docs.projectx.com/docs/getting-started/connection-urls */
-    public static final String TOPSTEPX_MARKET_HUB = "https://rtc.topstepx.com/hubs/market";
-
     public enum State { STOPPED, CONNECTING, LIVE, RETRYING, REPLACED }
 
     /** {@code serverTimeout} and {@code ping} are the SignalR defaults; {@code tooMany} follows HTTP 429. */
@@ -71,6 +68,7 @@ public final class MarketHubStream implements AutoCloseable {
 
     private final Callable<String> url;
     private final Callable<String> token;
+    private final Callable<String> renew;
     private final Map<String, Callable<String>> contracts;
     private final Function<String, OrderFlowTracker> trackers;
     private final Timing timing;
@@ -93,17 +91,15 @@ public final class MarketHubStream implements AutoCloseable {
     /**
      * @param url       market hub address
      * @param token     current session token, asked for at every (re)connect
+     * @param renew     logs in again; asked only when the server refused or revoked the current token
      * @param contracts engine symbol to contract id (CON.F.US...), asked for at every (re)connect
      */
-    public MarketHubStream(Callable<String> url, Callable<String> token, Map<String, Callable<String>> contracts) {
-        this(url, token, contracts, OrderFlowTrackers::forSymbol, Timing.DEFAULT, Clock.systemUTC());
-    }
-
-    MarketHubStream(Callable<String> url, Callable<String> token, Map<String, Callable<String>> contracts,
+    MarketHubStream(Callable<String> url, Callable<String> token, Callable<String> renew, Map<String, Callable<String>> contracts,
                     Function<String, OrderFlowTracker> trackers, Timing timing, Clock clock) {
         if (contracts.isEmpty()) throw new IllegalArgumentException("no contracts");
         this.url = url;
         this.token = token;
+        this.renew = renew;
         this.contracts = Map.copyOf(contracts);
         this.trackers = trackers;
         this.timing = timing;
@@ -114,9 +110,11 @@ public final class MarketHubStream implements AutoCloseable {
     }
 
     /** The runner hook: a started stream, or a no-op when {@code advisor.orderflow.mode} is OFF (no connection at all). */
-    public static AutoCloseable startIfEnabled(Callable<String> token, Map<String, Callable<String>> contracts) {
+    public static AutoCloseable startIfEnabled(String url, Callable<String> token, Callable<String> renew,
+                                               Map<String, Callable<String>> contracts) {
         if (AdvisorChain.configuredMode("orderflow") == SignalAdvisor.Mode.OFF || contracts.isEmpty()) return () -> {};
-        MarketHubStream stream = new MarketHubStream(() -> TOPSTEPX_MARKET_HUB, token, contracts);
+        MarketHubStream stream = new MarketHubStream(() -> url, token, renew, contracts, OrderFlowTrackers::forSymbol,
+                Timing.DEFAULT, Clock.systemUTC());
         stream.start();
         return stream;
     }
@@ -150,9 +148,10 @@ public final class MarketHubStream implements AutoCloseable {
         try {
             // suppliers may do network I/O: worker thread only, never under the lock
             String t = token.call();
-            boolean revoked;
-            synchronized (this) {
-                revoked = t != null && t.equals(revokedToken);
+            boolean revoked = isRevoked(t);
+            if (revoked) {
+                t = renew.call();
+                revoked = isRevoked(t);
             }
             if (t == null || t.isBlank() || revoked) {
                 fail(null, revoked ? "waiting for a new session token" : "no session token yet", Duration.ZERO);
@@ -180,6 +179,8 @@ public final class MarketHubStream implements AutoCloseable {
         }
     }
 
+    private synchronized boolean isRevoked(String t) { return t != null && t.equals(revokedToken); }
+
     /** The token is only ever sent encrypted; plain ws is for a test server on this machine. */
     static URI target(String base, String token) {
         URI u = URI.create(base);
@@ -200,6 +201,11 @@ public final class MarketHubStream implements AutoCloseable {
         Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
         if (cause instanceof WebSocketHandshakeException h && h.getResponse() != null) {
             int status = h.getResponse().statusCode();
+            if (status == 401) {   // expired: log in again before the next try
+                synchronized (this) {
+                    if (s == current) revokedToken = s.token;
+                }
+            }
             fail(s, "refused with HTTP " + status, status == 429 ? timing.tooMany() : Duration.ZERO);
         } else {
             fail(s, "connection failed (" + cause.getClass().getSimpleName() + ")", Duration.ZERO);

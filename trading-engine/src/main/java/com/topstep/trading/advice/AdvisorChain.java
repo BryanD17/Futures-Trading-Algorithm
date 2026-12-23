@@ -81,6 +81,25 @@ public final class AdvisorChain {
         return null;
     }
 
+    /** One line per advisor for the boot summary. Never throws. */
+    public List<String> status(java.time.Instant now, java.util.Collection<String> symbols) {
+        List<String> out = new ArrayList<>();
+        for (SignalAdvisor a : advisors) {
+            String name = "?";
+            String text;
+            try {
+                name = a.name();
+                SignalAdvisor.Mode mode = modes.apply(name);
+                text = mode == SignalAdvisor.Mode.OFF ? "OFF" : String.format("%-7s %s", mode, a.dataStatus(now, symbols));
+            } catch (RuntimeException e) {
+                EngineTelemetry.error("AdvisorChain.status", e);
+                text = "status unavailable";
+            }
+            out.add(String.format("%-10s %s", name, text));
+        }
+        return out;
+    }
+
     private void feed(String site, Consumer<SignalAdvisor> call) {
         for (SignalAdvisor a : advisors) {
             try {

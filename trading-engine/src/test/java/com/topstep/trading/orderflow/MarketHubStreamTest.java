@@ -47,6 +47,8 @@ class MarketHubStreamTest {
     private final Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
     private Level level;
     private volatile String token = TOKEN;
+    private volatile String renewed;   // what a new login returns; null = the same token again
+    private final java.util.concurrent.atomic.AtomicInteger renewals = new java.util.concurrent.atomic.AtomicInteger();
     private FakeHub hub;
     private MarketHubStream stream;
 
@@ -70,7 +72,7 @@ class MarketHubStreamTest {
     }
 
     private void start(MarketHubStream.Timing timing, Map<String, Callable<String>> contracts) {
-        stream = new MarketHubStream(hub::url, () -> token, contracts,
+        stream = new MarketHubStream(hub::url, () -> token, () -> { renewals.incrementAndGet(); return renewed == null ? token : (token = renewed); }, contracts,
                 s -> trackers.computeIfAbsent(s, x -> new OrderFlowTracker(1000)), timing, Clock.fixed(START, ZoneOffset.UTC));
         stream.start();
     }
@@ -191,6 +193,28 @@ class MarketHubStreamTest {
     }
 
     @Test
+    void expiredOrRevokedTokenIsRenewedByOneNewLogin() throws Exception {
+        start();
+        var c = hub.next();
+        c.accept(1);
+        c.drop();
+        c = hub.next();
+        assertThat(renewals).as("a lost connection is no reason to log in again").hasValue(0);
+        c.accept(1);
+        renewed = "fake2";
+        c.send("{\"type\":1,\"target\":\"GatewayLogout\",\"arguments\":[]}" + RS);
+        assertThat((c = hub.next()).requestLine).contains("=fake2 ");
+        renewed = "fake3";
+        hub.refuseWith = "401 Unauthorized";
+        c.drop();
+        hub.next();
+        hub.refuseWith = null;
+        String line;
+        do line = hub.next().requestLine; while (line.contains("=fake2 "));
+        assertThat(line).contains("=fake3 ");
+    }
+
+    @Test
     void refusalsBackOffAndServerTextIsScrubbed() throws Exception {
         hub.refuseWith = "429 Too Many Requests";
         start();
@@ -255,7 +279,7 @@ class MarketHubStreamTest {
 
     @Test
     void theTokenIsNeverSentUnencryptedToAnotherMachine() {
-        assertThat(MarketHubStream.target(MarketHubStream.TOPSTEPX_MARKET_HUB, "a b").toString())
+        assertThat(MarketHubStream.target("https://rtc.topstepx.com/hubs/market", "a b").toString())
                 .isEqualTo("wss://rtc.topstepx.com/hubs/market?access_token=a+b");
         assertThatThrownBy(() -> MarketHubStream.target("http://example.com/hubs/market", TOKEN))
                 .hasMessage("market hub url must be https");
@@ -263,6 +287,6 @@ class MarketHubStreamTest {
 
     @Test
     void offModeOpensNothing() throws Exception {
-        MarketHubStream.startIfEnabled(() -> { throw new AssertionError("asked for a token"); }, Map.of("MNQ", () -> MNQ)).close();
+        MarketHubStream.startIfEnabled("https://127.0.0.1:1/hubs/market", () -> { throw new AssertionError("asked for a token"); }, () -> null, Map.of("MNQ", () -> MNQ)).close();
     }
 }

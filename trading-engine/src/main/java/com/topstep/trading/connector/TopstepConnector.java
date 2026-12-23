@@ -81,6 +81,7 @@ public class TopstepConnector implements BracketBroker {
     // accountId. Cached after first resolution — it never changes for the
     // lifetime of the connector, and order paths must not re-run discovery.
     private volatile String cachedNumericAccountId;
+    private volatile JsonNode tradedAccount;
     private final Map<String, MarketDataListener> marketDataListeners = new ConcurrentHashMap<>();
     private final Map<String, OrderListener> orderListeners = new ConcurrentHashMap<>();
     private final Map<String, String> symbolToContractId = new ConcurrentHashMap<>();
@@ -529,6 +530,37 @@ public class TopstepConnector implements BracketBroker {
             authToken = token;
             logger.info("Authentication successful");
         }
+    }
+
+    /**
+     * V7: the trade stream for the order-flow advisor; a no-op while {@code advisor.orderflow.mode} is OFF. Receives
+     * only. It reads the contract ids bound for market data and never binds one itself, so it cannot influence orders.
+     */
+    public AutoCloseable startOrderFlow(java.util.Collection<String> symbols) {
+        Map<String, java.util.concurrent.Callable<String>> contracts = new HashMap<>();
+        for (String s : symbols) contracts.put(s, () -> symbolToContractId.get(s));
+        return com.topstep.trading.orderflow.MarketHubStream.startIfEnabled(marketHubUrl(apiUrl), () -> authToken, () -> {
+            authenticate();
+            return authToken;
+        }, contracts);
+    }
+
+    /** https://api.topstepx.com/api to https://rtc.topstepx.com/hubs/market; any other host serves both itself.
+     *  Source: https://gateway.docs.projectx.com/docs/getting-started/connection-urls */
+    static String marketHubUrl(String apiUrl) {
+        java.net.URI u = java.net.URI.create(apiUrl);
+        return u.getScheme() + "://" + u.getRawAuthority().replaceFirst("^api\\.", "rtc.") + "/hubs/market";
+    }
+
+    /** V7 boot summary: the matched account with most of its name hidden, and what the API says about it. */
+    public String describeAccount() {
+        JsonNode a = tradedAccount;
+        if (a == null) return "not resolved";
+        String name = a.path("name").asText("");
+        String masked = name.length() <= 8 ? name.substring(0, Math.min(4, name.length())) + "****"
+            : name.substring(0, 4) + "****" + name.substring(name.length() - 3);
+        return masked + ", practice account: " + (TopstepAccountGuard.isPractice(a) ? "YES" : "NO")
+            + ", simulated=" + a.path("simulated").asText("unknown");
     }
 
     /**
@@ -2091,6 +2123,7 @@ public class TopstepConnector implements BracketBroker {
                 TopstepAccountGuard.require(account);
 
                 cachedNumericAccountId = accId;
+                tradedAccount = account;
                 logger.info("Resolved trading account: {} (id={}, {})", accName, accId,
                     TopstepAccountGuard.describePolicy());
                 return account;

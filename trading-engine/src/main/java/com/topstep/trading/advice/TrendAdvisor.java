@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +91,21 @@ public final class TrendAdvisor implements SignalAdvisor {
                 "trend.withTrade", with + 0.0);
         if (with >= 0) return Advice.pass(name(), with > 0 ? "with the daily trend" : "flat", f);
         return Advice.size(name(), cfg.getDouble("trend.againstMultiplier", 0.5), "against the daily trend", f);
+    }
+
+    @Override
+    public String dataStatus(Instant now, Collection<String> symbols) {
+        int n = EngineConfig.current().getInt("trend.emaDays", 20);
+        LocalDate today = TradingSessionCalendar.sessionDate(now);
+        List<String> out = new ArrayList<>();
+        synchronized (this) {
+            for (String s : symbols) {
+                TreeMap<LocalDate, Close> days = closes.get(s);
+                int have = days == null ? 0 : days.headMap(today, false).size();
+                out.add((have < n ? "MISSING " : "") + s + " " + have + "/" + n + " days");
+            }
+        }
+        return String.join(", ", out);
     }
 
     /** Seeded with the simple mean of the first n closes, then the usual 2/(n+1) smoothing. */
