@@ -13,7 +13,7 @@ public final class Advisors {
         List<SignalAdvisor> list = new ArrayList<>();
         list.add(NewsAdvisor.configured());   // news
         list.add(new TrendAdvisor());   // trend
-        // orderflow
+        list.add(new OrderFlowAdvisor());   // orderflow
         list.add(new GexAdvisor());   // gex
         list.add(new ModelAdvisor());   // model
         return new AdvisorChain(list);
