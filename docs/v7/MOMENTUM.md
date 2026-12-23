@@ -16,11 +16,20 @@ It trades one MNQ contract (Micro Nasdaq), between 10:00 and 15:30 New York time
    - Otherwise it changes nothing.
 3. **At 15:30 it closes whatever is open.**
 
-So a trade can last from half an hour to most of the day, and many days have none.
+So a trade can last from half an hour to most of the day, and some days have none.
+
+**Holidays and early closes are skipped**: on US stock exchange holidays and on the days the market closes early (such as
+24 December and the day after Thanksgiving) it opens nothing, and closes a trade that is somehow still open.
+
+**Daily profit lock** (`momentum.profitLock`, on in the practice settings). R is what one trade risks, about $250. Once
+the day has been up 2R, it stops for the day when half of the day's best result is given back. That limit is set and raised
+only at the end of a half hour, never in between: moving it faster ruined the result in the tests. After a start later than
+10:00 the lock is off for the rest of that day, because the engine does not know the earlier trades.
 
 ## How it protects the account
 
-- **Stop:** 0.45% of the price away, but never more than the $250 a trade may lose. The order goes to Topstep as soon as
+- **Stop:** 0.45% of the price away, but capped at just under the $250 a trade may lose. With MNQ above about 27,700 the cap
+  decides, so the stop is slightly tighter than the 0.45% that was tested. The order goes to Topstep as soon as
   the entry is noticed as filled (about 2 seconds). Fees, and a price that jumps over the stop, come on top.
 - If $250 allowed only a stop closer than 0.30%, it does not trade: that was never tested.
 - **Entry:** a limit 8 ticks (2 points) worse than the last price, so it fills at once but not at any price. Not filled
@@ -30,15 +39,19 @@ So a trade can last from half an hour to most of the day, and many days have non
   stops new trades; an open trade is still closed by the rules above.
 - **Flatten All** closes the trade, but the next half hour may open a new one. To stay out, press Pause as well.
 - **No prices for 10 minutes** while a trade is open: it closes the trade.
+- **A closing order that fails** leaves the stop in place and is tried again with the next minute's price. If Topstep gives
+  no answer although it did close the trade, the loss or gain is booked at the last known price, marked as an estimate.
+- When momentum closes its trade, it closes **every** position the engine has, also MES or MGC left over from V7.
 - There is a profit target order 4% away, only because the engine needs one. It is not meant to be reached.
 
 ## What you see in window 1
 
 At the start, in the block `V7 BOOT SUMMARY`:
 
-    strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, 14/14 days of history)
+    strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock on, 14/14 days of history)
 
-It needs all 14 days. If it says `MISSING HISTORY`, it will not trade; stop and start again.
+It needs all 14 days. If it says `MISSING HISTORY`, it will not trade; stop and start again. In the first weeks after MNQ
+moves to a new contract month (March, June, September, December) a restart may not help: the new contract can lack old bars.
 
 Every half hour one line, for example (made-up numbers):
 
@@ -56,17 +69,31 @@ Any value other than `V7` or `MOMENTUM` stops the start with an error.
 
 - Backtest on TradingView candles May 2019 - Dec 2026 with these limits: 1,555 trades, about 41% winners, about +$28,100
   with one MNQ after costs, worst drop of closed trades $1,905, 2019 slightly negative; not a promise.
-- That worst drop is close to the $2,000 maximum loss of the account. A losing streak a little worse than any in the test
-  ends the account.
+  Source: the script `pine/lab/lab3.pine` (branch `lab/v7-research`), run on 23 December 2026, stop 0.45%, closed at 15:30,
+  one chart load per year, without the profit lock:
+
+  | Year | Trades | Result | Worst drop |
+  |---|---|---|---|
+  | 2019 from May | 133 | -$131 | $687 |
+  | 2020 | 210 | +$1,832 | $1,187 |
+  | 2021 | 200 | +$3,122 | $1,289 |
+  | 2022 | 241 | +$4,511 | $1,261 |
+  | 2023 | 205 | +$3,213 | $1,086 |
+  | 2024 | 190 | +$5,566 | $820 |
+  | 2025 | 190 | +$1,943 | $1,863 |
+  | 2026 | 186 | +$8,052 | $1,905 |
+
+- **Those are dollars at the price level of each year.** MNQ costs far more now, so the same moves cost more. A repeat of
+  the worst slump (16R) would be about **$4,000** with one MNQ at today's price: twice the $2,000 maximum loss of the account.
+- Red days, losing streaks, other timeframes and the profit lock: [MOMENTUM_RESEARCH_2026-12-23.md](MOMENTUM_RESEARCH_2026-12-23.md).
 - It was good on the Nasdaq only. The same rules on the S&P 500 (MES) came out flat, so it may be luck.
 - **It has not had a single real fill yet.** The order code was tested against a fake broker. Watch the first trades from
   start to finish.
-- The backtest entered at the closing price and traded through news. The engine enters up to about half a minute later (it asks for
-  prices every 30 seconds), and not at all
-  during the news pause (the 10:00 decision is skipped when a big number is released at 10:00).
+- The backtest entered at the closing price and traded through news. The engine enters up to about half a minute
+  later (it asks for prices every 30 seconds), and not at all during the news pause (the 10:00 decision is skipped when a
+  big number is released at 10:00) or on holidays and early-close days.
 
 ## Know this
 
-- **Do not run it on days when the market closes early.** The 10-minute check notices only after the market has closed,
-  when a closing order can no longer fill.
+- The holidays are worked out by rule. A one-off closing (a day of mourning, for example) is not known to it: do not run it then.
 - Do not trade MNQ by hand on the same account: it would treat your position as its own.

@@ -29,7 +29,7 @@ These settings only accept an account that TopstepX itself reports as a practice
 
 ## Every trading day
 
-1. VPN off, Mac plugged in, lid open. Do not run on days when the market closes early.
+1. VPN off, Mac plugged in, lid open. Momentum skips US holidays and early-close days by itself; do not run V7 on them.
 2. Only for V7, skip it while momentum trades: **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
    09:30 ET. Optional: without them, that check passes every trade. If you have no paid data source, type in the numbers
    you read from a gamma chart (`+1` = net gamma positive, `-1` = negative):
@@ -44,7 +44,8 @@ These settings only accept an account that TopstepX itself reports as a practice
    cd dashboard-frontend && npm install && npm run dev   # window 2
    ```
    Open http://localhost:3000, press **Start LIVE**, confirm. Loading takes a few minutes.
-5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES` and `strategy   MOMENTUM (... 14/14 days of history)`.
+5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES` and `strategy   MOMENTUM (... 14/14 days of history)`,
+   and on a holiday `NO TRADES on ...`.
    Best started before 09:30 ET; started later, it decides from the next half hour on. A line
    `!! DATA MISSING for ...` names the checks that will do nothing today. `model` is listed as missing until you train one ([MODEL.md](MODEL.md)).
 
