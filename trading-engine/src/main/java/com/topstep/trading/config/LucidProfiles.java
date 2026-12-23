@@ -65,18 +65,31 @@ public final class LucidProfiles {
         return m;
     }
 
+    /** A value of the {@code common:} block (rules shared by every plan), e.g. {@code v6_flatten_at_et}; fails loud when absent. */
+    @SuppressWarnings("unchecked")
+    public static String common(String key) {
+        Map<String, Object> root = new Yaml(new SafeConstructor(new LoaderOptions())).load(readYaml());
+        Object v = ((Map<String, Object>) root.getOrDefault("common", Map.of())).get(key);
+        if (v == null) throw new IllegalStateException("lucid_profiles.yaml: common." + key + " is required");
+        return v.toString();
+    }
+
     private static Map<String, LucidAccountProfile> load() {
+        return parse(readYaml());
+    }
+
+    private static String readYaml() {
         String override = System.getProperty(PATH_PROPERTY);
         try {
             if (override != null && !override.isBlank()) {
-                return parse(Files.readString(Path.of(override), StandardCharsets.UTF_8));
+                return Files.readString(Path.of(override), StandardCharsets.UTF_8);
             }
             try (InputStream in = LucidProfiles.class.getResourceAsStream(RESOURCE)) {
-                if (in != null) return parse(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                if (in != null) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
             }
             for (String rel : List.of("config/lucid_profiles.yaml", "../config/lucid_profiles.yaml")) {
                 Path p = Path.of(rel);
-                if (Files.isRegularFile(p)) return parse(Files.readString(p, StandardCharsets.UTF_8));
+                if (Files.isRegularFile(p)) return Files.readString(p, StandardCharsets.UTF_8);
             }
         } catch (IOException e) {
             throw new IllegalStateException("Cannot read lucid_profiles.yaml: " + e.getMessage(), e);
