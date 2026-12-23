@@ -1,0 +1,69 @@
+date,time,name,currency,impact,category,forecast,actual,previous,unit,actual_at,source
+# Published schedules, read 2026-12-22. Times are US Eastern. Update once a year (docs/v7/NEWS.md).
+# bls:  www.bls.gov/schedule/news_release/{empsit,cpi,ppi}.htm
+# bea:  www.bea.gov/news/schedule (later dates come from the live BEA calendar)
+# fomc: www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm (tentative; decision day = 2nd day).
+#       14:00 / 14:30 are the times the Fed listed for 2026-12-09, assumed for later meetings.
+#       2027-10-27 is left out: the Fed says that meeting has no policy decision.
+2026-11-06,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2026-11-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2026-11-13,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2026-12-04,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2026-12-09,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2026-12-09,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2026-12-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2026-12-15,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2026-12-23,08:30,GDP (Third Estimate),USD,HIGH,GDP_GROWTH,,,,,,bea
+2026-12-23,08:30,Personal Income and Outlays,USD,HIGH,INFLATION,,,,,,bea
+2027-01-08,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-01-13,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-01-14,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-01-27,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-01-27,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-02-05,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-02-11,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-02-12,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-03-05,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-03-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-03-12,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-03-17,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-03-17,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-04-02,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-04-13,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-04-14,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-04-28,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-04-28,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-05-07,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-05-12,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-05-13,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-06-04,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-06-09,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-06-09,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-06-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-06-11,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-07-02,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-07-14,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-07-15,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-07-28,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-07-28,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-08-06,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-08-10,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-08-11,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-09-03,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-09-10,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-09-14,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-09-15,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-09-15,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-10-08,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-10-14,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-10-15,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-11-05,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-11-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-11-12,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-11-17,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-11-17,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2027-12-03,08:30,Employment Situation,USD,HIGH,EMPLOYMENT,,,,,,bls
+2027-12-10,08:30,Consumer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2027-12-15,08:30,Producer Price Index,USD,HIGH,INFLATION,,,,,,bls
+2028-01-26,14:00,FOMC Statement,USD,HIGH,CENTRAL_BANK,,,,,,fomc
+2028-01-26,14:30,FOMC Press Conference,USD,HIGH,CENTRAL_BANK,,,,,,fomc
