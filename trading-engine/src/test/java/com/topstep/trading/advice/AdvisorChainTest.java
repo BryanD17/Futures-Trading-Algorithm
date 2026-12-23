@@ -80,4 +80,28 @@ class AdvisorChainTest {
         var second = of("b", s -> Advice.size("b", s.features().get("a.x") == 2.0 ? 0.5 : 1.0, "saw a.x", Map.of()));
         assertThat(chain(SignalAdvisor.Mode.ACTIVE, first, second).evaluate(SHORT).sizeMultiplier()).isEqualTo(0.5);
     }
+
+    @Test
+    void brokenInputsNeverEscapeTheChain() {
+        var features = new java.util.HashMap<String, Double>();
+        features.put("raidScore", null);
+        var setup = new SetupSnapshot("MNQ", OrderSide.SELL, SHORT.decisionTime(), 30636, 30674, 30558, 30510,
+                30634, 30638, 30605.5, 30673, 6, features);
+        var ok = of("a", s -> Advice.size("a", 0.5, "half", Map.of()));
+        assertThat(chain(SignalAdvisor.Mode.ACTIVE, ok).evaluate(setup).quantity(6)).isEqualTo(3);
+
+        SignalAdvisor noName = new SignalAdvisor() {
+            public String name() { throw new IllegalStateException("no name"); }
+            public Advice advise(SetupSnapshot s) { return Advice.skip("x", "x", Map.of()); }
+        };
+        assertThat(chain(SignalAdvisor.Mode.ACTIVE, noName).evaluate(SHORT)).isSameAs(AdvisorChain.Result.UNCHANGED);
+        assertThat(new AdvisorChain(List.of(ok), n -> null).evaluate(SHORT)).isSameAs(AdvisorChain.Result.UNCHANGED);
+    }
+
+    @Test
+    void quantityNeverExceedsTheRequestEvenForAHandBuiltResult() {
+        var r = new AdvisorChain.Result(false, 2.0, Double.NaN, "", List.of(), Map.of());
+        assertThat(r.quantity(6)).isEqualTo(6);
+        assertThat(r.quantity(-3)).isZero();
+    }
 }

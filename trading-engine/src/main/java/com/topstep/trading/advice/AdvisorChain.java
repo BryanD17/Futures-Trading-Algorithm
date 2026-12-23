@@ -25,7 +25,8 @@ public final class AdvisorChain {
 
         public int quantity(int requested) {
             if (skip) return 0;
-            return Math.max(Math.min(1, requested), (int) Math.floor(requested * sizeMultiplier + 1e-9));
+            int q = Math.max(Math.min(1, requested), (int) Math.floor(requested * sizeMultiplier + 1e-9));
+            return Math.max(0, Math.min(requested, q));   // H2 holds even for a hand-built Result
         }
 
         public double targetOr(double current) { return Double.isNaN(target) ? current : target; }
@@ -57,20 +58,29 @@ public final class AdvisorChain {
     public Result evaluate(SetupSnapshot setup) {
         List<Advice> out = new ArrayList<>();
         Map<String, Double> features = new TreeMap<>(setup.features());
+        features.values().removeIf(java.util.Objects::isNull);   // Map.copyOf below rejects nulls
         boolean skip = false;
         double mult = 1.0;
         double target = Double.NaN;
         StringBuilder why = new StringBuilder();
         for (SignalAdvisor a : advisors) {
-            SignalAdvisor.Mode mode = modes.apply(a.name());
-            if (mode == SignalAdvisor.Mode.OFF) continue;
+            SignalAdvisor.Mode mode;
+            String name;
+            try {
+                name = a.name();
+                mode = modes.apply(name);
+            } catch (RuntimeException e) {
+                EngineTelemetry.error("AdvisorChain.mode", e);
+                continue;   // fail-open: an advisor whose mode cannot be read is OFF
+            }
+            if (mode == null || mode == SignalAdvisor.Mode.OFF) continue;
             Advice advice;
             try {
                 advice = a.advise(setup.withFeatures(features));
-                if (advice == null) advice = Advice.pass(a.name(), "no advice", Map.of());
+                if (advice == null) advice = Advice.pass(name, "no advice", Map.of());
             } catch (RuntimeException e) {
-                EngineTelemetry.error("AdvisorChain." + a.name(), e);
-                advice = Advice.pass(a.name(), "error, passed through: " + e.getMessage(), Map.of());
+                EngineTelemetry.error("AdvisorChain." + name, e);
+                advice = Advice.pass(name, "error, passed through: " + e.getMessage(), Map.of());
             }
             out.add(advice);
             features.putAll(advice.features());

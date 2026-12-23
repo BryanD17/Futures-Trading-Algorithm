@@ -78,4 +78,16 @@ class EntryLadderTest {
             assertThat(l.stream().mapToInt(EntryLadder.Rung::quantity).sum()).isLessThanOrEqualTo(q);
         }
     }
+
+    @Test
+    void nonFiniteInputsMeanNoOrders() {
+        double n = Double.NaN, inf = Double.POSITIVE_INFINITY;
+        for (OrderSide side : OrderSide.values()) {
+            assertThat(EntryLadder.plan(side, n, 99, 101, 98, 102, 100, 3, FRONT, 0.25, 0.5, inf)).isEmpty();
+            assertThat(EntryLadder.plan(side, n, 99, 101, 98, 102, 100, 3, FRONT, 0.25, 0.5, 1e12)).isEmpty();
+            assertThat(EntryLadder.plan(side, 100, 99, 101, 98, 102, n, 3, FRONT, 0.25, 0.5, 1e12)).isEmpty();
+            assertThat(EntryLadder.plan(side, inf, 99, 101, 98, 102, 90, 3, FRONT, 0.25, 0.5, inf)).isEmpty();
+            assertThat(EntryLadder.plan(side, 100, 99, 101, 98, 102, side == OrderSide.BUY ? 90 : 110, 3, FRONT, 0.25, 0.5, inf)).isEmpty();
+        }
+    }
 }

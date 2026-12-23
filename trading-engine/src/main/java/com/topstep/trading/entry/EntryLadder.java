@@ -33,6 +33,9 @@ public final class EntryLadder {
                                   double oteLow, double oteHigh, double stop, int quantity,
                                   int[] weights, double tickSize, double tickValue, double riskBudget) {
         if (quantity < 1 || !(tickSize > 0) || !(tickValue > 0) || !(riskBudget > 0)) return List.of();
+        // A NaN line rounds to price 0 and an infinite budget fits anything: no numbers, no orders.
+        if (!Double.isFinite(line) || !Double.isFinite(stop) || !Double.isFinite(tickSize)
+                || !Double.isFinite(tickValue) || !Double.isFinite(riskBudget)) return List.of();
         boolean isLong = side == OrderSide.BUY;
         double lo = max(zoneLow, oteLow, line);
         double hi = min(zoneHigh, oteHigh, line);
