@@ -1,0 +1,158 @@
+package com.topstep.trading.backtest.v7;
+
+import com.topstep.trading.advice.Advice;
+import com.topstep.trading.advice.AdvisorChain;
+import com.topstep.trading.advice.SetupSnapshot;
+import com.topstep.trading.advice.SignalAdvisor;
+import com.topstep.trading.event.StrategySignalEvent;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The whole run on the repo's one-week real tape. Checks the machinery; says nothing about an edge. */
+class V7BacktestTest {
+
+    private static final Path TAPE = Path.of("src/test/resources/tape");
+
+    @TempDir Path dir;
+
+    private static V7Backtest.Run run(AdvisorChain chain, String... more) throws IOException {
+        List<String> a = new ArrayList<>(List.of("--mnq", TAPE.resolve("real_MNQ_1m.json").toString(), "--mes", TAPE.resolve("real_MES_1m.json").toString()));
+        a.addAll(List.of(more));
+        return V7Backtest.run(V7Backtest.Options.parse(a.toArray(new String[0])), chain);
+    }
+
+    private static final AdvisorChain NONE = new AdvisorChain(List.of());
+
+    private static AdvisorChain skipShorts() {
+        return new AdvisorChain(List.of(new SignalAdvisor() {
+            @Override public String name() { return "trend"; }
+            @Override public Advice advise(SetupSnapshot s) {
+                Map<String, Double> f = Map.of("trend.up", 1.0);
+                return s.isLong() ? Advice.pass("trend", "", f) : Advice.skip("trend", "short", f);
+            }
+        }));
+    }
+
+    /** Same columns as the oracle: time, side, entry, stop, t1, t2, size. */
+    private static String key(Setup s) {
+        return String.format(Locale.ROOT, "%s,%s,%.2f,%.2f,%.2f,%.2f,%d", s.snap.decisionTime(), s.snap.side(), s.snap.entry(), s.snap.stop(),
+                s.snap.target1(), s.target2, s.snap.quantity());
+    }
+
+    @Test
+    void setupsEqualTheParityOracle() throws IOException {
+        List<String> oracle = new ArrayList<>();
+        for (String l : Files.readAllLines(Path.of("../parity/java_signals.csv")).stream().skip(1).toList()) {
+            String[] c = l.split(",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", -1);
+            oracle.add(String.join(",", c[12], c[1], c[2], c[3], c[4], c[5], c[6]));
+        }
+        assertThat(run(NONE).replay().setups()).extracting(V7BacktestTest::key).containsExactlyElementsOf(oracle).hasSize(8);
+    }
+
+    @Test
+    void twoRunsWriteIdenticalBytes() throws IOException {
+        run(NONE).report().write(dir.resolve("a"));
+        run(NONE).report().write(dir.resolve("b"));
+        for (String f : List.of("report.md", "trades.csv", "setups.csv")) {
+            assertThat(dir.resolve("a").resolve(f)).hasSameBinaryContentAs(dir.resolve("b").resolve(f));
+        }
+    }
+
+    @Test
+    void decisionsDoNotChangeWhenTheFutureIsCutOff() throws IOException {
+        V7Backtest.Run full = run(NONE);
+        long cut = Instant.parse("2026-09-25T15:34:00Z").getEpochSecond(); // the 5th setup is decided at this moment
+        BarSeries mnq = BarSeries.build("MNQ", BarFiles.load(TAPE.resolve("real_MNQ_1m.json"), "MNQ").stream().filter(b -> b.ts() < cut).toList());
+        BarSeries mes = BarSeries.build("MES", BarFiles.load(TAPE.resolve("real_MES_1m.json"), "MES").stream().filter(b -> b.ts() < cut).toList());
+        List<Setup> early = new SignalReplay(mnq, mes, 30, 90, NONE, List.of()).run().setups();
+        assertThat(early).hasSize(5).extracting(s -> s.snap).containsExactlyElementsOf(full.replay().setups().subList(0, 5).stream().map(s -> s.snap).toList());
+    }
+
+    @Test
+    void entriesNeverComeBeforeTheDecisionAndTradesNeverOverlap() throws IOException {
+        V7Backtest.Run r = run(NONE);
+        for (AccountSim.Result v : r.results().values()) {
+            int free = -1;
+            for (AccountSim.Trade t : v.trades) {
+                boolean market = v.variant.entry() == AccountSim.Entry.MARKET_5M_CLOSE;
+                assertThat(t.fill().entryBar).isGreaterThanOrEqualTo(t.setup().bar + (market ? 0 : 1));
+                assertThat(t.setup().bar).isGreaterThanOrEqualTo(free);
+                free = t.fill().exitBar;
+            }
+        }
+    }
+
+    @Test
+    void shadowChangesNothingAndActiveOnlyRemoves() throws IOException {
+        V7Backtest.Run r = run(skipShorts(), "--advisors", "trend=SHADOW", "--advisors", "trend=ACTIVE");
+        String plain = trades(r, "");
+        assertThat(trades(r, "trend=SHADOW")).isEqualTo(plain);
+        assertThat(r.results().get(new AccountSim.Variant(AccountSim.Entry.SINGLE, FillModel.Exit.T1, "trend=ACTIVE")).trades)
+                .isNotEmpty().allMatch(t -> t.setup().isLong());
+        assertThat(r.report().setups()).contains("trend.up").contains("adv2_skip");
+        assertThat(System.getProperty("advisor.trend.mode")).as("modes are restored").isNull();
+    }
+
+    private static String trades(V7Backtest.Run r, String advisors) {
+        StringBuilder s = new StringBuilder();
+        r.results().forEach((v, x) -> {
+            if (v.advisors().equals(advisors)) x.trades.forEach(t -> s.append(v.entry()).append(v.exit()).append(t.setup().bar).append(' ').append(t.net()).append('\n'));
+        });
+        return s.toString();
+    }
+
+    @Test
+    void aRollGapIsNotAPriceMove() throws IOException {
+        // The same tape, but the last two days are "the next contract", 700 points higher.
+        long roll = Instant.parse("2026-09-27T22:00:00Z").getEpochSecond();
+        BarSeries mnq = BarSeries.build("MNQ", rolled("MNQ", roll, 700));
+        BarSeries mes = BarSeries.build("MES", rolled("MES", roll, 50));
+        assertThat(mnq.seg[mnq.n - 1]).isEqualTo(1);
+        List<Setup> plain = run(NONE).replay().setups();
+        List<Setup> s = new SignalReplay(mnq, mes, 30, 90, NONE, List.of()).run().setups();
+        double gap = mnq.shift(0, 1);
+        assertThat(gap).isBetween(600.0, 800.0);
+        // Before the roll nothing changes; after it no level is off by anything like the gap.
+        assertThat(s.subList(0, 5)).extracting(V7BacktestTest::key).containsExactlyElementsOf(plain.subList(0, 5).stream().map(V7BacktestTest::key).toList());
+        for (Setup x : s.subList(5, s.size())) {
+            assertThat(Math.abs(x.snap.entry() - mnq.close[x.bar])).isLessThan(100);
+            assertThat(Math.abs(x.snap.finalTarget() - x.snap.entry())).isLessThan(500);
+        }
+        assertThat(s.size()).isGreaterThan(5);
+    }
+
+    private static List<BarFiles.Raw> rolled(String root, long roll, double gap) throws IOException {
+        return BarFiles.load(TAPE.resolve("real_" + root + "_1m.json"), root).stream().map(b -> {
+            double g = b.ts() >= roll ? gap : 0;
+            return new BarFiles.Raw(b.ts(), g > 0 ? "2" : "1", b.open() + g, b.high() + g, b.low() + g, b.close() + g, b.volume());
+        }).toList();
+    }
+
+    @Test
+    void theSnapshotOfPackage02IsUsedWhenTheSignalCarriesOne() {
+        SetupSnapshot mine = new SetupSnapshot("MNQ", com.topstep.trading.domain.OrderSide.BUY, Instant.EPOCH, 1, 0, 2, 3, 1, 1, 1, 1, 1, Map.of());
+        assertThat(SetupAdapter.snapshot(new WithSnapshot(mine), null, Instant.EPOCH, 1, 0.25)).isSameAs(mine);
+    }
+
+    public static final class WithSnapshot extends StrategySignalEvent {
+        private final SetupSnapshot s;
+
+        WithSnapshot(SetupSnapshot s) {
+            super(SignalType.LONG_ENTRY, "MNQ", com.topstep.trading.domain.OrderSide.BUY, 1, 0, 3, "");
+            this.s = s;
+        }
+
+        public SetupSnapshot getSnapshot() { return s; }
+    }
+}
