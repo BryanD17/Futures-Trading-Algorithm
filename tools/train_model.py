@@ -343,32 +343,50 @@ def auc(y, s):
     return float((rank[y == 1].sum() - pos * (pos + 1) / 2) / (pos * (len(y) - pos)))
 
 
-def bootstrap(day, r, mult, alpha, seed):
-    """Resamples whole trading days. Returns CIs of (with - without) and of the same minus plain down-sizing."""
-    _, g = np.unique(day, return_inverse=True)
-    sums = np.stack([np.bincount(g, w) for w in (np.ones(len(r)), r, mult, mult * r)], axis=1)
+def block_skill(n, rr, mm, mr):
+    """One test block's total R with the model, minus the same average size spread evenly over its setups.
+
+    Per block, never pooled: each block has its own model, so the average size differs between blocks. Pooled, a
+    block that happens to skip more in a bad stretch would count as skill at picking setups.
+    """
+    return mr - mm * rr / n
+
+
+def selection_skill(block, r, mult):
+    """Point estimate, in R per setup, of what bootstrap() puts an interval around."""
+    parts = [block == b for b in np.unique(block)]
+    return float(sum(block_skill(i.sum(), r[i].sum(), mult[i].sum(), (mult * r)[i].sum()) for i in parts) / len(r))
+
+
+def bootstrap(day, block, r, mult, alpha, seed):
+    """Resamples whole trading days inside each test block. Returns CIs of (with - without) and of the skill."""
     rng = np.random.default_rng(seed)
     total = max(RESAMPLES, int(math.ceil(20 / alpha)))
-    gain, skill = [], []
-    for start in range(0, total, 1000):
-        s = sums[rng.integers(0, len(sums), (min(1000, total - start), len(sums)))].sum(axis=1)
-        n, rr, mm, mr = s.T
-        gain.append((mr - rr) / n)
-        skill.append(mr / n - mm / n * rr / n)
+    gain, skill = np.zeros(total), np.zeros(total)
+    for b in np.unique(block):
+        i = block == b
+        _, g = np.unique(day[i], return_inverse=True)
+        sums = np.stack([np.bincount(g, w) for w in (np.ones(i.sum()), r[i], mult[i], mult[i] * r[i])], axis=1)
+        for start in range(0, total, 1000):
+            part = slice(start, min(start + 1000, total))
+            s = sums[rng.integers(0, len(sums), (part.stop - start, len(sums)))].sum(axis=1)
+            n, rr, mm, mr = s.T
+            gain[part] += mr - rr
+            skill[part] += block_skill(n, rr, mm, mr)
     levels = [alpha / 2, 1 - alpha / 2]
-    return [np.quantile(np.concatenate(v), levels).tolist() for v in (gain, skill)]
+    return [np.quantile(v / len(r), levels).tolist() for v in (gain, skill)]
 
 
 def evaluate(d, family, alpha, seed):
     """The whole recipe replayed through time: every number below is from setups the model had not seen."""
     n = len(d)
     p, base, used = np.full(n, np.nan), np.full(n, np.nan), np.zeros(n, bool)
-    mult, loss_up = np.ones(n), {}
+    mult, loss_up, block = np.ones(n), {}, np.zeros(n, int)
     rng = np.random.default_rng(seed)
     for train, test in splits(d, OUTER_FOLDS):
         m = fit(d, train, family, seed)
         x = columns(d, m)[test]
-        p[test], base[test], used[test] = score(m, x), d.y[train].mean(), True
+        p[test], base[test], used[test], block[test] = score(m, x), d.y[train].mean(), True, test[0]
         mult[test] = multiplier(m, p[test])
         ok = np.isfinite(p[test])
         if ok.any():
@@ -386,7 +404,7 @@ def evaluate(d, family, alpha, seed):
     scored = used & np.isfinite(p)
     if not scored.any():
         raise NotEnoughData("too many inputs missing: no out-of-sample setup could be scored")
-    gain, skill = bootstrap(d.day[used], d.r[used], mult[used], alpha, seed)
+    gain, skill = bootstrap(d.day[used], block[used], d.r[used], mult[used], alpha, seed)
     r, k = d.r[used], mult[used]
     e = {"setups": int(used.sum()), "scored": int(scored.sum()),
          "auc": auc(d.y[scored], p[scored]),
@@ -394,7 +412,7 @@ def evaluate(d, family, alpha, seed):
          "avgRWithout": float(r.mean()), "avgRWith": float((k * r).mean()),
          "skipped": int((k == 0).sum()), "reduced": int(((k > 0) & (k < 1)).sum()), "avgSize": float(k.mean()),
          "improvement": float(((k - 1) * r).mean()), "improvementCI": gain,
-         "selectionSkill": float((k * r).mean() - k.mean() * r.mean()), "selectionSkillCI": skill}
+         "selectionSkill": selection_skill(block[used], r, k), "selectionSkillCI": skill}
     e["importance"] = dict(sorted(((f, v / used.sum()) for f, v in loss_up.items()), key=lambda kv: -kv[1]))
     e["calibration"] = []
     for part in np.array_split(np.flatnonzero(scored)[np.argsort(p[scored], kind="stable")], 5):
@@ -423,7 +441,7 @@ def choose(results):
 def gates(e):
     return {"log loss beats the base rate": e["logLoss"] < e["logLossBaseRate"],
             "improvement in R after costs: whole CI above 0": e["improvementCI"][0] > 0,
-            "better than just trading smaller: whole CI above 0": e["selectionSkillCI"][0] > 0}
+            "better than trading smaller at random in the same period: whole CI above 0": e["selectionSkillCI"][0] > 0}
 
 
 def train(d, seed=7, prior_trials=0, families=("logistic", "trees")):

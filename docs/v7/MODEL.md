@@ -62,7 +62,9 @@ The engine reads `model.file` (empty = `~/topstep-trading/setup_model.json`) onc
 - **Gates.** All three must pass, otherwise `approved` is false and the engine ignores the model even in ACTIVE:
   1. its probabilities beat simply quoting the usual win rate;
   2. average R after costs is better with the model, and the whole confidence interval is above zero;
-  3. it also beats *trading smaller at random*. Without this, "skip everything" would pass for any losing strategy.
+  3. it also beats *trading smaller at random in the same period*, and that whole interval is above zero too. Each of the five
+     test periods is compared with itself. So neither "skip everything in a losing strategy" nor "happened to trade
+     less in a bad month" counts as skill.
 - **AUC**: 0.50 = coin flip. Expect 0.52 to 0.60 if there is anything there. Much higher usually means a leak.
 - **Calibration**: when it says 40%, about 40% should have won.
 - **By year**: a gain that comes from one year only is weak evidence.
@@ -78,15 +80,27 @@ Everything in the report is out of sample. "Not approved" is the most likely res
 - **Two candidates**: a regularised logistic regression and small boosted trees. The trees win only if they are better on both
   out-of-sample log loss and average R. Settings, probability calibration and thresholds are picked inside the
   training part, never on the test blocks.
-- **Interval**: resamples whole trading days, 95% shared over every look at the data (Bonferroni).
+- **Interval**: resamples whole trading days inside each test period, 95% shared over every look at the data (Bonferroni).
 - **Half size is counted honestly**: half of one contract is still one contract.
 - **Minimum data**: 500 filled setups, 150 of the rarer outcome, 100 trading days. That leaves about 300 test setups, where
   average R is still only known to about ±0.14 R. Below it the tool refuses and writes nothing.
 - **Inputs** come from a fixed list of numbers known at decision time. Label columns (`y_*`), advisor verdicts and unknown
   columns stop the run. So does an allowed column that predicts the result too well to be honest.
 
-With random outcomes (synthetic, 900 setups per run, logistic only) 1 of 300 models was wrongly approved, and 3 of 300 when the
-strategy itself loses money. In that second case gate 2 alone would have let 127 through; gate 3 is there for that.
+**How often does it approve a useless model?** Measured on synthetic random data where no input has any link to the result
+(900 setups per run). Approved by mistake:
+
+| Win rate of the made-up strategy | logistic only, 1000 runs each | both candidates (the default), 200 runs each |
+|---|--:|--:|
+| steady, about break-even | 0.2% | 0.0% |
+| steady, loses money | 1.4% | 1.0% |
+| drifts slowly up and down, about break-even | 0.3% | 0.5% |
+| drifts slowly up and down, loses money | 1.1% | 3.0% (6 of 200) |
+| drifts, and wins and losses come in runs, about break-even | 0.4% | not measured |
+| drifts, and wins and losses come in runs, loses money | 1.1% | not measured |
+
+200 runs are few: 6 of 200 fits a true rate anywhere from about 1% to 6%. The weak spot is a strategy that loses money,
+which is why the report warns when the average stays negative. Do not trade such a model, approved or not.
 
 ## When the engine passes a setup through unchanged
 

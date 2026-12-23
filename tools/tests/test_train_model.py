@@ -61,9 +61,26 @@ class TrainModelTest(unittest.TestCase):
     def test_skipping_everything_in_a_losing_strategy_is_not_skill(self):
         n = 400
         r = np.random.default_rng(3).normal(-0.5, 1, n)
-        gain, skill = tm.bootstrap(np.arange(n), r, np.zeros(n), 0.05, 1)
+        gain, skill = tm.bootstrap(np.arange(n), np.zeros(n), r, np.zeros(n), 0.05, 1)
         self.assertGreater(gain[0], 0)
         self.assertLessEqual(skill[0], 1e-12)
+
+    def test_skipping_more_in_a_bad_period_is_timing_not_skill(self):
+        n, block = 400, np.repeat([0, 1], 200)
+        r = np.random.default_rng(3).normal(0, 0.3, n) + np.where(block == 0, -1.0, 1.0)
+        mult = np.where(block == 0, 0.0, 1.0)
+        self.assertGreater((mult * r).mean() - mult.mean() * r.mean(), 0.4, "pooled, this looks like skill")
+        _, skill = tm.bootstrap(np.arange(n), block, r, mult, 0.05, 1)
+        self.assertLessEqual(skill[0], 1e-9)
+        self.assertAlmostEqual(tm.selection_skill(block, r, mult), 0.0)
+
+    def test_picking_setups_inside_each_period_is_skill(self):
+        n, block = 400, np.repeat([0, 1], 200)
+        r = np.random.default_rng(3).normal(0, 1, n) + np.where(block == 0, -1.0, 1.0)
+        mult = np.where(r < np.where(block == 0, -1.0, 1.0), 0.0, 1.0)
+        _, skill = tm.bootstrap(np.arange(n), block, r, mult, 0.05, 1)
+        self.assertGreater(skill[0], 0)
+        self.assertTrue(skill[0] < tm.selection_skill(block, r, mult) < skill[1])
 
     def test_outcomes_can_never_be_inputs(self):
         path = fx.write(self.dir / "setups.csv", fx.rows(1, n=20))
