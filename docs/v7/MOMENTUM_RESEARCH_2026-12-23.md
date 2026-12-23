@@ -57,3 +57,26 @@ Once the day has been up 2R ($500), at the next 30m close set a floor at half of
 Total 199R against 190R, worst slump 9R against 16R. Passed with it: 50K 68% (against 62%), 100K 100% (89%), 150K with two MNQ 86% (74%).
 Better in both halves on the 50K (56% against 49%, 75% against 70%). It must only move at 30m closes: a check inside the bar can cut
 the total to 111R. An earlier version of this test credited the floor price after price had already passed it; these numbers are corrected.
+
+## Pass in 1 or 2 days (50K, $3,000 target, $1,000 daily loss)
+
+Script: `pine/lab/account_sim.js`. 2-day account: stop for the day at +$1,500. 1-day account: no daily cap. No time limit on either;
+the last two columns count only accounts that finished that fast. Starts are days with a trade (54% of days). Plain exit, no profit lock.
+
+| Account, loss rule | MNQ | Passed in the end | Blown | Passed on day 1 | Passed within 2 days |
+|---|---|---|---|---|---|
+| 2-day, $2,000 end-of-day | 1 | 67% | 33% | - | 0% |
+| | 3 | 51% | 49% | - | 2.9% |
+| | 6 | 37% | 63% | - | 6.1% |
+| 1-day, $2,000 end-of-day | 1 | 66% | 34% | 0.1% | 0.3% |
+| | 3 | 51% | 49% | 2.7% | 6.1% |
+| | 6 | 49% | 51% | 16% | 24% |
+| | 10 | 46% | 54% | 23% | 33% |
+| 2-day, $1,200 intraday | 1 | 21% | 79% | - | 0% |
+| | 3 | 7% | 93% | - | 0.8% |
+| 1-day, $1,200 intraday | 1 | 21% | 79% | 0% | 0.1% |
+| | 3 | 6% | 94% | 0.1% | 1.0% |
+| | 6 | 1% | 99% | 0.3% | 0.6% |
+
+With the edge removed, a 1-day account with 6 MNQ still passes 32% of the time and one with 1 MNQ 19%: at size, luck does most of the work.
+The daily loss is assumed to stop exactly at $1,000; real fills at 6 or more contracts would be worse.
