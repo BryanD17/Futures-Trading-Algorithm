@@ -664,6 +664,8 @@ public final class OteSetupDriver {
         }
         double entry = roundTick(PdArrayLocator.entryLevel(best.get(), z));
         if (core.recordOteAlarm(entry, best.get().kind(), best.get().farEdge(), candle.getTimestamp())) {
+            ctx.pdArrayLow = best.get().bottom();
+            ctx.pdArrayHigh = best.get().top();
             publish(new OteAlarmEvent(symbol, candle.getTimestamp(), z.bullish(), best.get().kind(),
                     best.get().bottom(), best.get().top(), entry, z.f62(), z.f79(),
                     ictOb ? reaction + " | pd " + lastPdPick : reaction));

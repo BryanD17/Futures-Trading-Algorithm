@@ -104,4 +104,23 @@ class AdvisorChainTest {
         assertThat(r.quantity(6)).isEqualTo(6);
         assertThat(r.quantity(-3)).isZero();
     }
+
+    @Test
+    void entryBlockIsTheFirstReasonOfAnActiveAdvisorAndNeverThrows() {
+        Instant now = Instant.parse("2026-09-28T12:28:00Z");
+        SignalAdvisor broken = blocking("gex", () -> { throw new IllegalStateException("x"); });
+        SignalAdvisor news = blocking("news", () -> "CPI at 08:30 ET");
+        assertThat(chain(SignalAdvisor.Mode.ACTIVE, broken, news).entryBlock(now)).isEqualTo("news: CPI at 08:30 ET");
+        assertThat(chain(SignalAdvisor.Mode.SHADOW, news).entryBlock(now)).isNull();
+        assertThat(chain(SignalAdvisor.Mode.OFF, news).entryBlock(now)).isNull();
+        assertThat(chain(SignalAdvisor.Mode.ACTIVE, of("trend", s -> null)).entryBlock(now)).isNull();
+    }
+
+    private static SignalAdvisor blocking(String name, java.util.function.Supplier<String> why) {
+        return new SignalAdvisor() {
+            public String name() { return name; }
+            public Advice advise(SetupSnapshot s) { return null; }
+            public String entryBlock(Instant now) { return why.get(); }
+        };
+    }
 }
