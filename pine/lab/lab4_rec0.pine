@@ -1,0 +1,396 @@
+//@version=6
+// Research only: no orders, no alerts. Runs on any intraday chart timeframe and logs result tables.
+// M: noise-area momentum (Zarattini, Aziz, Barbon 2024) by session and exit rule, on the chart timeframe.
+// P: OTE pullback entries, alone and only in the direction momentum already points. Swing / trend-shift / fib anchors follow
+//    "Smart Money Fibonacci OTE Engine" (c) ChartPrime, MPL 2.0 (https://mozilla.org/MPL/2.0/).
+indicator("V7 LAB4", overlay = true, max_bars_back = 2000)
+const string NY = "America/New_York"
+float TK = syminfo.mintick
+float USD = syminfo.pointvalue
+int hm = hour(time, NY) * 60 + minute(time, NY)
+int hmc = hour(time_close, NY) * 60 + minute(time_close, NY)
+string hy = str.tostring(year(time, NY) % 100) + (month(time, NY) <= 6 ? "a" : "b")
+type Stat
+    string name
+    int n = 0
+    int w = 0
+    float s = 0.0
+    float sq = 0.0
+    float gp = 0.0
+    float gl = 0.0
+    float usd = 0.0
+    float peak = 0.0
+    float dd = 0.0
+    int ls = 0
+    int mls = 0
+    int hn = 0
+    float hs = 0.0
+    int hw = 0
+    map<string, float> hb
+    map<string, int> bn
+mk(string nm) => Stat.new(nm, hb = map.new<string, float>(), bn = map.new<string, int>())
+method add(Stat this, float r, float usd, string k, bool hv) =>
+    this.n += 1
+    this.ls := r > 0.02 ? 0 : this.ls + 1
+    this.mls := math.max(this.mls, this.ls)
+    if hv
+        this.hn += 1
+        this.hs += r
+        this.hw += r > 0.02 ? 1 : 0
+    this.w += r > 0.02 ? 1 : 0
+    this.s += r
+    this.sq += r * r
+    if r > 0
+        this.gp += r
+    else
+        this.gl -= r
+    this.usd += usd
+    this.peak := math.max(this.peak, this.usd)
+    this.dd := math.max(this.dd, this.peak - this.usd)
+    this.hb.put(k, nz(this.hb.get(k)) + r)
+    this.bn.put(k, (this.bn.contains(k) ? this.bn.get(k) : 0) + 1)
+    this.n
+method txt(Stat this) =>
+    string o = this.name + ": "
+    if this.n > 1
+        float m = this.s / this.n
+        float sd = math.sqrt(math.max(this.sq / this.n - m * m, 1e-9))
+        o += "n" + str.tostring(this.n) + " win" + str.tostring(100.0 * this.w / this.n, "#") + "% avg" + str.tostring(m, "#.###") + " PF" + str.tostring(this.gp / math.max(this.gl, 1e-9), "#.##") + " t" + str.tostring(m / (sd / math.sqrt(this.n)), "#.#") + " $" + str.tostring(this.usd, "#") + " dd" + str.tostring(this.dd, "#") + " L" + str.tostring(this.mls) + " hv" + str.tostring(this.hn) + "/" + str.tostring(100.0 * this.hw / math.max(this.hn, 1), "#") + "%/" + str.tostring(this.hs, "#.#") + " |"
+        for k in this.hb.keys()
+            o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.hb.get(k), "#.#")
+    o
+
+
+const int REC = 0
+const float SP = 0.0045       // stop distance: 0.45% of price, about $250 on one MNQ today
+float cost = 4 * TK
+[vA, vM] = request.security(syminfo.tickerid, "D", [ta.atr(5)[1] / close[1], ta.sma(ta.atr(5) / close, 50)[1]], lookahead = barmerge.lookahead_on)
+bool hv = vA > vM
+int tfm = timeframe.multiplier
+type Days
+    array<float> v
+type Ses
+    string name
+    int start
+    int len
+    float o = na
+    float pc = na
+    float vn = 0.0
+    float vd = 0.0
+    float vw = na
+    float ub = na
+    float lb = na
+    int state = 0
+    int bars = 0
+    array<Days> hist
+type Pos
+    int d = 0
+    float e = na
+    float st = na
+    float mfe = 0.0
+    bool half = false
+    float got = 0.0
+    int block = 0
+    float dayUsd = 0.0
+const int NS = 4
+const int NX = 6
+var array<Ses> ses = array.new<Ses>()
+var array<Stat> sM = array.new<Stat>()
+var array<Pos> pM = array.new<Pos>()
+exitName(int x) => x == 0 ? "band" : x == 1 ? "BE@1R" : x == 2 ? "half@1R+BE" : x == 3 ? "keep50%" : x == 4 ? "target2R" : "BE@0.5R"
+if barstate.isfirst
+    ses.push(Ses.new("NY", 570, 360, hist = array.new<Days>()))
+    ses.push(Ses.new("LDN", 180, 360, hist = array.new<Days>()))
+    ses.push(Ses.new("ASIA", 1080, 480, hist = array.new<Days>()))
+    ses.push(Ses.new("ALLDAY", 1080, 1290, hist = array.new<Days>()))
+    for s in ses
+        for i = 0 to int(s.len / tfm)
+            s.hist.push(Days.new(array.new<float>()))
+        for x = 0 to NX - 1
+            sM.push(mk(s.name + " " + exitName(x)))
+            pM.push(Pos.new())
+var string rec = ""
+var string recDay = ""
+var array<string> recs = array.new<string>()
+usdOf(float pts) => pts * USD
+method close_(Pos p, Stat q, float px, string k, bool h) =>
+    float pts = (px - p.e) * p.d
+    float all = p.half ? (p.got + pts) / 2 : pts
+    all -= cost
+    q.add(all / (p.e * SP), usdOf(all), k, h)
+    p.dayUsd += usdOf(all)
+    p.d := 0
+    p.half := false
+    all
+var float rthClose = na
+if barstate.isconfirmed
+    for si = 0 to NS - 1
+        Ses s = ses.get(si)
+        int mo = (hm - s.start + 1440) % 1440
+        bool inS = mo < s.len and mo % tfm == 0
+        if inS
+            int slot = int(mo / tfm)
+            bool last = mo + tfm >= s.len
+            if slot == 0
+                s.o := open
+                s.pc := si == 0 ? rthClose : close[1]
+                s.vn := 0
+                s.vd := 0
+                s.bars := 0
+                s.state := 0
+                for x = 0 to NX - 1
+                    pM.get(si * NX + x).block := 0
+                    pM.get(si * NX + x).dayUsd := 0
+            s.bars += 1
+            s.vn += hlc3 * volume
+            s.vd += volume
+            s.vw := s.vn / math.max(s.vd, 1)
+            array<float> h = s.hist.get(slot).v
+            bool ready = h.size() == 14 and not na(s.pc) and not na(s.o)
+            float sg = ready ? h.avg() : na
+            s.ub := math.max(s.o, s.pc) * (1 + sg)
+            s.lb := math.min(s.o, s.pc) * (1 - sg)
+            if ready
+                if close > s.ub and close > s.vw
+                    s.state := 1
+                else if close < s.lb and close < s.vw
+                    s.state := -1
+                else if s.state > 0 and close < s.vw or s.state < 0 and close > s.vw
+                    s.state := 0
+            for x = 0 to NX - 1
+                int id = si * NX + x
+                Pos p = pM.get(id)
+                Stat q = sM.get(id)
+                float hiM = na
+                float loM = na
+                if p.d != 0
+                    float r = p.e * SP
+                    hiM := p.dayUsd + usdOf((p.d > 0 ? high - p.e : p.e - low))
+                    loM := p.dayUsd + usdOf((p.d > 0 ? low - p.e : p.e - high))
+                    if p.d > 0 ? low <= p.st : high >= p.st
+                        bool managed = (p.st - p.e) * p.d > -0.9 * r
+                        loM := p.dayUsd + usdOf((p.st - p.e) * p.d)
+                        int was = p.d
+                        p.close_(q, p.d > 0 ? math.min(p.st, open) : math.max(p.st, open), hy, hv)
+                        if managed and x > 0
+                            p.block := was
+                    else
+                        float f = p.d > 0 ? high - p.e : p.e - low
+                        if x == 4 and f >= 2 * r
+                            int was = p.d
+                            p.close_(q, p.e + p.d * 2 * r, hy, hv)
+                            p.block := was
+                        else
+                            if x == 2 and not p.half and f >= r
+                                p.half := true
+                                p.got := r
+                                p.st := p.e
+                            p.mfe := math.max(p.mfe, f)
+                            if (x == 1 and p.mfe >= r) or (x == 5 and p.mfe >= 0.5 * r)
+                                p.st := p.e
+                            if x == 3 and p.mfe >= r
+                                p.st := p.e + p.d * 0.5 * p.mfe
+                if ready
+                    int want = p.d
+                    if last
+                        want := 0
+                    else if close > s.ub and close > s.vw
+                        want := 1
+                    else if close < s.lb and close < s.vw
+                        want := -1
+                    else
+                        p.block := 0
+                        if p.d > 0 and close < math.max(s.ub, s.vw) or p.d < 0 and close > math.min(s.lb, s.vw)
+                            want := 0
+                    if want != p.d
+                        if p.d != 0
+                            p.close_(q, close, hy, hv)
+                        if want != 0 and want != p.block
+                            p.d := want
+                            p.e := close
+                            p.st := close * (1 - want * SP)
+                            p.mfe := 0
+                            p.half := false
+                            p.block := 0
+                else if last and p.d != 0
+                    p.close_(q, close, hy, hv)
+                if id == REC
+                    if slot == 0
+                        if rec != ""
+                            recs.push(recDay + rec)
+                        rec := ""
+                        recDay := str.format_time(time, "yyMMdd", NY)
+                    if not na(hiM)
+                        rec += "," + str.tostring(loM, "#") + "," + str.tostring(hiM, "#") + "," + str.tostring(p.dayUsd + (p.d != 0 ? usdOf((close - p.e) * p.d) : 0.0), "#")
+            h.push(math.abs(close / s.o - 1))
+            if h.size() > 14
+                h.shift()
+        else
+            for x = 0 to NX - 1
+                Pos p = pM.get(si * NX + x)
+                if p.d != 0
+                    p.close_(sM.get(si * NX + x), open, hy, hv)
+    if hm >= 570 and hm < 960
+        rthClose := close
+// ---------------------------------------------------------------- P. OTE pullback
+swingState() =>
+    int L = 10
+    float ph = ta.pivothigh(high, L, L)
+    float pl = ta.pivotlow(low, L, L)
+    var float lh = na
+    var float ll = na
+    var int tr = 0
+    var float ah = na
+    var float al = na
+    float h0 = lh
+    float l0 = ll
+    if not na(ph)
+        lh := ph
+    if not na(pl)
+        ll := pl
+    if not na(ph) and not na(h0)
+        if ph > h0 and tr <= 0
+            tr := 1
+            al := ll
+            ah := ph
+    if not na(pl) and not na(l0)
+        if pl < l0 and tr >= 0
+            tr := -1
+            ah := lh
+            al := pl
+    if tr == 1 and not na(ph)
+        ah := math.max(ah, ph)
+    if tr == -1 and not na(pl)
+        al := math.min(al, pl)
+    [tr, ah, al]
+[tr, ah, al] = swingState()
+const int NP = 12
+var array<Stat> sP = array.new<Stat>()
+var array<Pos> pP = array.new<Pos>()
+var array<string> used = array.new<string>()
+var array<float> tgP = array.new<float>()
+if barstate.isfirst
+    for v = 0 to NP - 1
+        int f = int(v / 4)
+        sP.push(mk("OTE" + (f == 0 ? "" : f == 1 ? "+MOM" : "+MOM+FVG") + (v % 4 == 0 ? " to-swing" : v % 4 == 1 ? " to-swing BE" : v % 4 == 2 ? " 2R BE" : " half@1R BE")))
+        pP.push(Pos.new())
+        used.push("")
+        tgP.push(na)
+var array<float> zt = array.new<float>()
+var array<float> zb = array.new<float>()
+var array<int> zd = array.new<int>()
+var int oD = 0
+var float oE = na
+var float oS = na
+var float oT = na
+var bool oF = false
+var bool oM = false
+var string oK = ""
+bool endDay = hmc >= 930 and hmc < 1080
+closeP(Pos p, Stat q, float px) =>
+    float pts = (px - p.e) * p.d
+    float all = (p.half ? (p.got + pts) / 2 : pts) - cost
+    q.add(all / p.mfe, usdOf(all), hy, hv)     // mfe holds the risk here
+    p.d := 0
+    p.half := false
+    all
+if barstate.isconfirmed
+    for v = 0 to NP - 1
+        Pos p = pP.get(v)
+        Stat q = sP.get(v)
+        bool now = false
+        int f = int(v / 4)
+        int x = v % 4
+        if p.d == 0 and oD != 0 and oK != used.get(v) and (f == 0 or oM) and (f < 2 or oF)
+            if oD > 0 ? low <= oE - TK : high >= oE + TK
+                p.d := oD
+                p.e := oD > 0 ? math.min(open, oE) : math.max(open, oE)
+                p.st := oS
+                p.mfe := math.abs(oE - oS)
+                p.half := false
+                p.got := 0
+                tgP.set(v, x == 2 ? p.e + oD * 2 * p.mfe : oT)
+                used.set(v, oK)
+                now := true
+        if p.d != 0
+            float r = p.mfe
+            float fav = p.d > 0 ? high - p.e : p.e - low
+            if p.d > 0 ? low <= p.st : high >= p.st
+                closeP(p, q, now ? p.st : p.d > 0 ? math.min(p.st, open) : math.max(p.st, open))
+            else if not now and (p.d > 0 ? high >= tgP.get(v) : low <= tgP.get(v))
+                closeP(p, q, tgP.get(v))
+            else if endDay
+                closeP(p, q, close)
+            else if not now and fav >= r and x > 0
+                if x == 3 and not p.half
+                    p.half := true
+                    p.got := r
+                p.st := p.e
+    if zt.size() > 0
+        for i = zt.size() - 1 to 0
+            if (zd.get(i) > 0 and close < zb.get(i)) or (zd.get(i) < 0 and close > zt.get(i))
+                zt.remove(i)
+                zb.remove(i)
+                zd.remove(i)
+    if low > high[2]
+        zt.push(low)
+        zb.push(high[2])
+        zd.push(1)
+    if high < low[2]
+        zt.push(low[2])
+        zb.push(high)
+        zd.push(-1)
+    if zt.size() > 40
+        zt.shift()
+        zb.shift()
+        zd.shift()
+    oD := 0
+    if tr != 0 and ah > al and ah - al >= 40 * TK and not (hmc >= 900 and hmc < 1080)
+        float rg = ah - al
+        float e = tr > 0 ? ah - 0.705 * rg : al + 0.705 * rg
+        float st = tr > 0 ? al - 4 * TK : ah + 4 * TK
+        if (tr > 0 ? close > e : close < e) and math.abs(e - st) <= e * SP
+            oD := tr
+            oE := e
+            oS := st
+            oT := tr > 0 ? ah : al
+            oK := str.tostring(tr) + str.tostring(ah) + "_" + str.tostring(al)
+            oM := false
+            for si = 0 to 2
+                Ses s = ses.get(si)
+                int mo = (hm - s.start + 1440) % 1440
+                if mo < s.len and s.state == tr
+                    oM := true
+            float zHi = tr > 0 ? ah - 0.618 * rg : al + 0.786 * rg
+            float zLo = tr > 0 ? ah - 0.786 * rg : al + 0.618 * rg
+            oF := false
+            if zt.size() > 0
+                for i = 0 to zt.size() - 1
+                    if zd.get(i) == tr and zb.get(i) <= zHi and zt.get(i) >= zLo
+                        oF := true
+var int t0 = time
+varip bool done = false
+if (barstate.islastconfirmedhistory or barstate.islast) and not done
+    done := true
+    string hd = "L4 " + syminfo.ticker + " tf" + timeframe.period + " " + str.format_time(t0, "yyyy-MM-dd") + " to " + str.format_time(time, "yyyy-MM-dd")
+    if REC < 0
+        for si = 0 to NS - 1
+            string o = hd + " M"
+            for x = 0 to NX - 1
+                o += "\n" + sM.get(si * NX + x).txt()
+            log.info(o)
+        string o = hd + " P"
+        for v = 0 to NP - 1
+            o += "\n" + sP.get(v).txt()
+        log.info(o)
+    else
+        if rec != ""
+            recs.push(recDay + rec)
+        string b = hd + " R"
+        if recs.size() > 0
+            for i = 0 to recs.size() - 1
+                if str.length(b) + str.length(recs.get(i)) > 3900
+                    log.info(b)
+                    b := hd + " R"
+                b += "\n" + recs.get(i)
+        log.info(b)
