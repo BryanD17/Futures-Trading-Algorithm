@@ -20,7 +20,8 @@
 //
 // Day and phase numbers are gross (before commission). The tester charges $1 a contract per side = $2 a round trip. Pine does not
 // allow an input there: change it under Settings > Properties > Commission.
-// The $2,000 maximum loss limit of the account is NOT checked here.
+// Maximum loss limit: floor = highest end-of-day balance - $2,000, never above the start balance. It moves only at the end of the
+// trading day. Touching it inside a candle = account lost. Assumes no payout yet; balance = phase profit, gross like the rest.
 strategy("Model 1 - both setups, 5 MNQ", shorttitle = "Model1", overlay = true, process_orders_on_close = true, calc_on_every_tick = false, initial_capital = 50000, currency = currency.USD, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 1.0, slippage = 1, margin_long = 0, margin_short = 0, max_bars_back = 500)
 i_phase = input.string("EVAL", "phase", options = ["EVAL", "FUNDED"])
 i_start = input.time(timestamp("16 Nov 2026 00:00 -0500"), "phase starts", tooltip = "Phase profit counts from here. No trades before it. The momentum band still learns from older bars.")
@@ -28,6 +29,8 @@ i_target = input.float(3000, "phase target $", minval = 1)
 i_win = input.float(1550, "EVAL: max daily win $", minval = 1, tooltip = "Shrinks to what is missing to the target. FUNDED always uses what is missing to the target.")
 i_dllE = input.float(1000, "EVAL: max daily loss $", minval = 1)
 i_dllF = input.float(700, "FUNDED: max daily loss $", minval = 1)
+i_mll = input.float(2000, "maximum loss limit $", minval = 1, tooltip = "Trails the highest end-of-day balance and stops rising at the start balance.")
+i_restart = input.bool(true, "Restart after blown", tooltip = "The next trading day starts a new account, always in EVAL. Off: no more trades.")
 i_qty = input.int(5, "max contracts", minval = 1, maxval = 50)
 i_stop = input.float(55, "MOM: stop (points)", minval = 1)
 i_risk = input.float(550, "ICT: risk per trade $", minval = 1)
@@ -186,15 +189,17 @@ float sigT = has5 ? math.round_to_mintick(aT.last()) : na
 int sigK = has5 ? aK.last() : 0
 
 // ---------------------------------------------------------------- helpers
-// Tighter of the trade's own stop / target and the price where the day limit is reached, so a limit also works inside a bar.
-bracket(int dir, float ref, int q, float tradeS, float tradeT, float lossRoom, float winRoom) =>
-    float ds = ref - dir * lossRoom / (q * USD)
+// Tighter of the trade's own stop / target and the price where a limit is reached, so a limit also works inside a bar.
+// The account floor wins a tie with the day loss limit. Its stop is rounded away from the entry, so a hit really reaches the floor.
+bracket(int dir, float ref, int q, float tradeS, float tradeT, float lossRoom, float floorRoom, float winRoom) =>
+    bool acct = floorRoom <= lossRoom
+    float ds = ref - dir * math.min(lossRoom, floorRoom) / (q * USD)
     float dt = ref + dir * winRoom / (q * USD)
-    ds := dir > 0 ? math.ceil(ds / TK - 0.001) * TK : math.floor(ds / TK + 0.001) * TK
+    ds := (dir > 0) != acct ? math.ceil(ds / TK - 0.001) * TK : math.floor(ds / TK + 0.001) * TK
     dt := dir > 0 ? math.ceil(dt / TK - 0.001) * TK : math.floor(dt / TK + 0.001) * TK
     bool dayS = na(tradeS) or (dir > 0 ? ds > tradeS : ds < tradeS)
     bool dayT = na(tradeT) or (dir > 0 ? dt < tradeT : dt > tradeT)
-    [dayS ? ds : tradeS, dayT ? dt : tradeT, dayS ? "day loss limit" : "stop", dayT ? "day win limit" : "T1"]
+    [dayS ? ds : tradeS, dayT ? dt : tradeT, dayS ? (acct ? "account floor" : "day loss limit") : "stop", dayT ? "day win limit" : "T1"]
 setExit(string id, float s, float t, string cs, string cw) =>
     strategy.exit("x " + id, from_entry = id, stop = s, limit = t, comment_loss = cs, comment_profit = cw)
     s
@@ -222,6 +227,11 @@ var float total = 0.0       // closed profit of the phase, gross
 var float dayStart = 0.0    // the same at the start of the trading day
 var int ended = 0           // 1 win limit, -1 loss limit
 var bool done = false
+var string phaseNow = i_phase       // a new account after a blown one is always EVAL
+var float peak = 0.0        // highest end-of-day balance
+var float acctFloor = -i_mll
+var bool blown = false
+bool blownNow = false
 var int pend = 0            // direction of the working ICT limit
 var int pendKey = 0
 var int usedKey = 0
@@ -230,10 +240,10 @@ var float ownT = na
 var float mE = na
 var float mS = na
 var float mT = na
-float dll = i_phase == "EVAL" ? i_dllE : i_dllF
+float dll = i_dllE
 float cap = i_target
 float dayPnl = 0.0
-float phase = 0.0
+var float phase = 0.0
 
 if barstate.isconfirmed
     // momentum band and VWAP
@@ -260,6 +270,15 @@ if barstate.isconfirmed
     bool rolled = dk != curDay
     if rolled
         curDay := dk
+        if blown and i_restart
+            blown := false
+            phaseNow := "EVAL"
+            total := 0
+            peak := 0
+            seen := strategy.closedtrades
+        else if not blown
+            peak := math.max(peak, phase)       // still the value of the last bar of the day before
+        acctFloor := math.min(peak - i_mll, 0)
         dayStart := total
         ended := 0
     bool newClosed = strategy.closedtrades > seen
@@ -271,16 +290,21 @@ if barstate.isconfirmed
     float openP = pos != 0 ? (close - strategy.position_avg_price) * strategy.position_size * USD : 0.0
     phase := total + openP
     dayPnl := phase - dayStart
-    cap := i_phase == "EVAL" ? math.min(i_win, i_target - dayStart) : i_target - dayStart
-    if not done and phase >= i_target - 0.01
+    dll := phaseNow == "EVAL" ? i_dllE : i_dllF
+    cap := phaseNow == "EVAL" ? math.min(i_win, i_target - dayStart) : i_target - dayStart
+    if not done and not blown and phase <= acctFloor + 0.01
+        blown := true
+        blownNow := true
+        label.new(bar_index, low, "✕ BLOWN", style = label.style_label_up, color = color.new(#b3261e, 0), textcolor = color.white, size = size.huge)
+    if not done and not blown and phase >= i_target - 0.01
         done := true
-        label.new(bar_index, high, i_phase == "EVAL" ? "EVAL PASSED" : "HANDOFF - big day done", style = label.style_label_down, color = color.new(#0b6e4f, 0), textcolor = color.white, size = size.huge)
-    if ended == 0 and not done
+        label.new(bar_index, high, phaseNow == "EVAL" ? "EVAL PASSED" : "HANDOFF - big day done", style = label.style_label_down, color = color.new(#0b6e4f, 0), textcolor = color.white, size = size.huge)
+    if ended == 0 and not done and not blown
         ended := dayPnl >= cap - 0.01 ? 1 : dayPnl <= -dll + 3 ? -1 : 0      // $3 = rounding of the stop to a tick
     if pend != 0 and (pos != 0 or newClosed)
         usedKey := pendKey
         pend := 0
-    bool may = not done and ended == 0 and time_close > i_start
+    bool may = not done and not blown and ended == 0 and time_close > i_start
     bool momPos = pos != 0 and str.startswith(strategy.opentrades.entry_id(0), "MOM")
     // what momentum wants
     int want = momPos ? pos : 0
@@ -299,7 +323,7 @@ if barstate.isconfirmed
         string why = ""
         if not may
             out := true
-            why := done ? "phase target" : "day limit"
+            why := blown ? "account blown" : done ? "phase target" : "day limit"
         else if rolled
             out := true
             why := "session over"
@@ -314,7 +338,7 @@ if barstate.isconfirmed
             strategy.close_all(comment = why)
         else if not momEntry
             string id = strategy.opentrades.entry_id(0)
-            [s, t, cs, cw] = bracket(pos, strategy.position_avg_price, int(math.abs(strategy.position_size)), momPos ? strategy.position_avg_price - pos * i_stop : ownS, momPos ? na : ownT, dll + total - dayStart, cap - total + dayStart)
+            [s, t, cs, cw] = bracket(pos, strategy.position_avg_price, int(math.abs(strategy.position_size)), momPos ? strategy.position_avg_price - pos * i_stop : ownS, momPos ? na : ownT, dll + total - dayStart, total - acctFloor, cap - total + dayStart)
             setExit(id, s, t, cs, cw)
             mE := strategy.position_avg_price
             mS := s
@@ -330,7 +354,7 @@ if barstate.isconfirmed
         momEntry := true
     if momEntry
         float ref = close + want * TK       // 1 tick of slippage, as set in strategy()
-        [s, t, cs, cw] = bracket(want, ref, i_qty, ref - want * i_stop, na, dll + dayPnl, cap - dayPnl)
+        [s, t, cs, cw] = bracket(want, ref, i_qty, ref - want * i_stop, na, dll + dayPnl, phase - acctFloor, cap - dayPnl)
         string id = idOf("MOM", want)
         strategy.entry(id, want > 0 ? strategy.long : strategy.short, qty = i_qty)
         setExit(id, s, t, cs, cw)
@@ -338,7 +362,7 @@ if barstate.isconfirmed
         mS := s
         mT := t
     else if q >= 1
-        [s, t, cs, cw] = bracket(sigD, sigE, q, sigS, sigT, dll + dayPnl, cap - dayPnl)
+        [s, t, cs, cw] = bracket(sigD, sigE, q, sigS, sigT, dll + dayPnl, phase - acctFloor, cap - dayPnl)
         string id = idOf("ICT", sigD)
         strategy.entry(id, sigD > 0 ? strategy.long : strategy.short, qty = q, limit = sigE)
         setExit(id, s, t, cs, cw)
@@ -361,8 +385,8 @@ plot(vw, "VWAP (09:30 ET)", color = color.new(color.orange, 0), style = plot.sty
 plot(mE, "entry", color = color.new(color.blue, 0), linewidth = 2, style = plot.style_linebr)
 plot(mS, "stop", color = color.new(color.maroon, 0), linewidth = 2, style = plot.style_linebr)
 plot(mT, "target", color = color.new(color.green, 0), linewidth = 2, style = plot.style_linebr)
-bgcolor(ended > 0 or done ? color.new(color.green, 88) : ended < 0 ? color.new(color.red, 88) : na, title = "day ended by a limit")
-var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(#131722, 0), border_width = 1, border_color = color.new(#363a45, 0))
+bgcolor(blownNow ? color.new(color.red, 55) : ended > 0 or done ? color.new(color.green, 88) : ended < 0 ? color.new(color.red, 88) : na, title = "day ended by a limit / account blown")
+var table tb = table.new(position.top_right, 2, 7, bgcolor = color.new(#131722, 0), border_width = 1, border_color = color.new(#363a45, 0))
 row(int r, string a, string b, color c) =>
     table.cell(tb, 0, r, a, text_color = color.new(#b2b5be, 0), text_halign = text.align_left, text_size = size.normal)
     table.cell(tb, 1, r, b, text_color = c, text_halign = text.align_right, text_size = size.normal)
@@ -371,9 +395,10 @@ usd(float x) => (x < 0 ? "-$" : "$") + str.tostring(math.abs(x), "#,##0")
 if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
     color good = #4caf9a
     color bad = #ff7b7b
-    row(0, "Phase", i_phase, color.white)
+    row(0, "Phase", phaseNow, color.white)
     row(1, "Phase profit", usd(phase) + " of " + usd(i_target), phase < 0 ? bad : good)
     row(2, "Today", usd(dayPnl), dayPnl < 0 ? bad : good)
     row(3, "Room to win limit", usd(math.max(cap - dayPnl, 0)), color.white)
     row(4, "Room to loss limit", usd(math.max(dll + dayPnl, 0)), color.white)
-    row(5, "Status", done ? "target reached" : ended > 0 ? "day ended: win limit" : ended < 0 ? "day ended: loss limit" : pend != 0 ? "limit working" : "trading", color.white)
+    row(5, "Blows at", usd(acctFloor), color.white)
+    row(6, "Status", blown ? "BLOWN" : done ? "target reached" : ended > 0 ? "day ended: win limit" : ended < 0 ? "day ended: loss limit" : pend != 0 ? "limit working" : "trading", color.white)
