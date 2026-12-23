@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static safety checks for the built Pine strategy (V6 Agent 02, task 02.4). Fails CI on violation.
 
-    python3 tools/pine_lint.py pine/dist/LucidICT_v6.pine
+    python3 tools/pine_lint.py pine/dist/LucidICT_v7.pine
 
 Regex / AST-light: comments and string literals are understood, call arguments are matched by
 balanced parentheses across lines, and block structure is read from Pine's indentation.
@@ -21,11 +21,21 @@ Rules (each prints PASS/FAIL with evidence):
   L7 entry-has-stop    every strategy.entry id has a strategy.exit(from_entry = <id>, stop = ...)
                        (an exit without from_entry covers all entries)                         (I2)
   L8 no-secrets        no URLs, webhook endpoints, key/secret/password literals or long tokens  (R5/AP-9)
-  L9 no-tick-entries   strategy() does not set calc_on_every_tick = true; pyramiding is 0      (AP-3/I5/AP-10)
+  L9 no-tick-entries   strategy() does not set calc_on_every_tick = true; pyramiding is 0, or exactly 3
+                       when L11 passes                                                          (AP-3/I5/AP-10)
   L10 alert-message    every order call (entry/order/exit/close/close_all) passes a non-empty
                        alert_message = ...; an empty payload fails the relay alert
                        (PLATFORM_FACTS A6: "order calls without alert_message yield an empty string";
                        CrossTrade: the empty payload makes the alert fail)                     (04.1/I2)
+
+  L11 ladder-only      with pyramiding 3: a strategy.entry with limit= sits under
+                       `if i_entryMode != "MARKET_ON_CONFIRM"`, one without limit= under
+                       `if i_entryMode == "MARKET_ON_CONFIRM"`; every entry is under `if entryReject == ""`;
+                       the reject chain holds `if ldDir != 0` (one ladder at a time) and the flatOk(...)
+                       check; limit entries take their side from the one `dir` of the signal    (I1/V7)
+  L12 compile-classes  the CE10182 / CE10235 classes of #184-#188: no function or method name defined twice
+                       or named like a Pine built-in that is called on objects; no function body that ends in
+                       an assignment; no `if c ? a : b` without parentheses
 
 Rules L4-L7 apply to every entry PRESENT: a dist with zero entries (Agent 03 not merged yet) passes
 them vacuously and says so. Python 3.9+ standard library only.
@@ -36,6 +46,9 @@ import sys
 FILE_MARKER_RE = re.compile(r"^// ==== file: (\S+) ====$")
 ORDER_FUNCS = ("strategy.entry", "strategy.order", "strategy.exit", "strategy.close_all",
                "strategy.close", "strategy.cancel_all", "strategy.cancel")
+BUILTIN_METHODS = {"add", "contains", "get", "set", "push", "pop", "shift", "unshift", "size", "clear", "remove",
+                   "insert", "fill", "sum", "max", "min", "first", "last", "copy", "slice", "delete", "put", "keys",
+                   "values", "join", "concat", "sort", "includes", "avg", "indexof", "range"}
 OWN_SYMBOLS = {"syminfo.tickerid", '""', "''", "syminfo.ticker"}
 
 
@@ -205,7 +218,7 @@ class Lint:
             expr = positional(parts, 2) or named_arg(parts, "expression") or ""
             if la is not None and re.fullmatch(r"barmerge\.lookahead_off", la):
                 continue
-            if la is not None and re.fullmatch(r"barmerge\.lookahead_on", la) and "[1]" in expr:
+            if la is not None and re.fullmatch(r"barmerge\.lookahead_on", la) and self.all_offset(expr):
                 continue
             bad.append("line {}: lookahead={}".format(line, la))
         # lookahead_on anywhere else (e.g. other request.* functions) without [1]
@@ -215,6 +228,13 @@ class Lint:
         n = len(calls)
         self.add("L3 lookahead", not bad,
                  ("; ".join(bad)) if bad else "{} request.security call(s), all lookahead_off (or on+[1])".format(n))
+
+    @staticmethod
+    def all_offset(expr):
+        """Every element of the requested expression (a tuple or one value) ends in [1]."""
+        e = expr.strip()
+        items = split_args(e[1:-1]) if e.startswith("[") and e.endswith("]") else [e]
+        return bool(items) and all(x.replace(" ", "").endswith("[1]") for x in items)
 
     def entries(self):
         return self.calls("strategy.entry")
@@ -365,9 +385,78 @@ class Lint:
             if cet is not None and cet.strip() == "true":
                 bad.append("calc_on_every_tick = true")
             pyr = named_arg(parts, "pyramiding")
-            if pyr is not None and pyr.strip() != "0":
-                bad.append("pyramiding = " + pyr.strip())
-        self.add("L9 no-tick-entries", not bad, "; ".join(bad) if bad else "calc_on_every_tick off, pyramiding 0")
+            pyr = "0" if pyr is None else pyr.strip()
+            if pyr not in ("0", "3"):
+                bad.append("pyramiding = " + pyr)
+            elif pyr == "3" and self.ladder_problems():
+                bad.append("pyramiding = 3 without the ladder guards (L11)")
+        self.add("L9 no-tick-entries", not bad, "; ".join(bad) if bad else "calc_on_every_tick off, pyramiding " + (pyr if decl else "0"))
+
+    # L11
+    def pyramids(self):
+        decl = self.calls("strategy")
+        return bool(decl) and (named_arg(split_args(decl[0][1]), "pyramiding") or "0").strip() != "0"
+
+    def ladder_problems(self):
+        if not self.entries():
+            return ["no strategy.entry to justify pyramiding"]
+        bad = []
+        flat = re.sub(r"[ \t]+", " ", self.code)
+        if not re.search(r'if ldDir != 0\s*\n\s*entryReject := "', flat):
+            bad.append("no `if ldDir != 0` reject (one ladder at a time)")
+        if not re.search(r"not flatOk\([^\n]*\n\s*entryReject := \"", flat):
+            bad.append("no flatOk(...) reject")
+        for line, args, _ in self.entries():
+            parts = split_args(args)
+            anc = self.ancestors(line)
+            is_limit = named_arg(parts, "limit") is not None
+            if named_arg(parts, "stop") is not None:
+                bad.append("strategy.entry at line {} is a stop entry".format(line))
+            want = 'if i_entryMode {} "MARKET_ON_CONFIRM"'.format("!=" if is_limit else "==")
+            if want not in anc:
+                bad.append("strategy.entry at line {} is not under `{}`".format(line, want))
+            if 'if entryReject == ""' not in anc:
+                bad.append("strategy.entry at line {} is not under the reject chain".format(line))
+            side = positional(parts, 1) or named_arg(parts, "direction") or ""
+            if is_limit and side != "dir > 0 ? strategy.long : strategy.short":
+                bad.append("limit entry at line {} does not take its side from `dir`".format(line))
+        return bad
+
+    def ladder_only(self):
+        bad = self.ladder_problems() if self.pyramids() else []
+        self.add("L11 ladder-only", not bad, "; ".join(bad) if bad else
+                 ("only the limit modes can hold more than one entry" if self.pyramids() else "pyramiding 0"))
+
+    # L12
+    def compile_classes(self):
+        bad, seen = [], {}
+        ml = self.masked.split("\n")
+        for i, ln in enumerate(ml):
+            if re.search(r"^\s*(else )?if [^(\n]*\?", ln):
+                bad.append("line {}: ternary condition without parentheses".format(i + 1))
+            m = re.match(r"^(?:export )?(?:method )?([A-Za-z_]\w*)\s*\([^\n]*\)\s*=>\s*(.*)$", ln)
+            if not m:
+                continue
+            name = m.group(1)
+            if name in seen:
+                bad.append("line {}: {} is also defined at line {} (CE10182)".format(i + 1, name, seen[name]))
+            seen[name] = i + 1
+            if name in BUILTIN_METHODS:
+                bad.append("line {}: {} overloads a built-in method (CE10182)".format(i + 1, name))
+            if m.group(2).strip():
+                continue
+            body = []
+            for nxt in ml[i + 1:]:
+                if nxt.strip() and not nxt.startswith("    "):
+                    break
+                if nxt.strip():
+                    body.append(nxt)
+            tail = body[-1] if body else ""
+            if not re.match(r"^    \S", tail) and not any(re.match(r"^    switch\b", b) for b in body):
+                bad.append("line {}: {} ends inside a nested block (CE10235)".format(i + 1, name))
+            elif re.match(r"^    \S.*?(:=|[+\-*/]=)", tail) or re.match(r"^    [\w<>]+ \w+ = ", tail):
+                bad.append("line {}: {} ends in an assignment (CE10235)".format(i + 1, name))
+        self.add("L12 compile-classes", not bad, "; ".join(bad) if bad else "{} functions checked".format(len(seen)))
 
     # L10
     def alert_message(self):
@@ -396,6 +485,8 @@ class Lint:
         self.no_secrets()
         self.no_tick_entries()
         self.alert_message()
+        self.ladder_only()
+        self.compile_classes()
         return all(ok for _, ok, _ in self.results)
 
 
