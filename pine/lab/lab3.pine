@@ -1,0 +1,127 @@
+//@version=6
+// Research only: no orders, no alerts. Runs on any intraday chart timeframe and logs result tables.
+// Noise-area momentum (Zarattini, Aziz, Barbon 2024) under the bot's own limits: exit time and stop size.
+indicator("V7 LAB3", overlay = true, max_bars_back = 2000)
+const string NY = "America/New_York"
+float TK = syminfo.mintick
+float USD = syminfo.pointvalue
+int hm = hour(time, NY) * 60 + minute(time, NY)
+int hmc = hour(time_close, NY) * 60 + minute(time_close, NY)
+string hy = str.tostring(year(time, NY) % 100) + (month(time, NY) <= 6 ? "a" : "b")
+type Stat
+    string name
+    int n = 0
+    int w = 0
+    float s = 0.0
+    float sq = 0.0
+    float gp = 0.0
+    float gl = 0.0
+    float usd = 0.0
+    float peak = 0.0
+    float dd = 0.0
+    map<string, float> hb
+    map<string, int> bn
+mk(string nm) => Stat.new(nm, hb = map.new<string, float>(), bn = map.new<string, int>())
+method add(Stat this, float r, float usd, string k) =>
+    this.n += 1
+    this.w += r > 0.02 ? 1 : 0
+    this.s += r
+    this.sq += r * r
+    if r > 0
+        this.gp += r
+    else
+        this.gl -= r
+    this.usd += usd
+    this.peak := math.max(this.peak, this.usd)
+    this.dd := math.max(this.dd, this.peak - this.usd)
+    this.hb.put(k, nz(this.hb.get(k)) + r)
+    this.bn.put(k, (this.bn.contains(k) ? this.bn.get(k) : 0) + 1)
+    this.n
+method txt(Stat this) =>
+    string o = this.name + ": "
+    if this.n > 1
+        float m = this.s / this.n
+        float sd = math.sqrt(math.max(this.sq / this.n - m * m, 1e-9))
+        o += "n" + str.tostring(this.n) + " win" + str.tostring(100.0 * this.w / this.n, "#") + "% avg" + str.tostring(m, "#.###") + " PF" + str.tostring(this.gp / math.max(this.gl, 1e-9), "#.##") + " t" + str.tostring(m / (sd / math.sqrt(this.n)), "#.#") + " $" + str.tostring(this.usd, "#") + " dd" + str.tostring(this.dd, "#") + " |"
+        for k in this.hb.keys()
+            o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.hb.get(k), "#.#")
+    o
+
+const int NV = 10     // stop % (none, 0.45, 0.7, 1.0, 1.5) x last exit (16:00, 15:30 ET)
+stopPct(int v) => int(v / 2) == 0 ? 100.0 : int(v / 2) == 1 ? 0.45 : int(v / 2) == 2 ? 0.7 : int(v / 2) == 3 ? 1.0 : 1.5
+var array<Stat> sB = array.new<Stat>()
+var array<int> dd0 = array.new<int>(NV, 0)
+var array<float> ent = array.new<float>(NV, na)
+var array<float> worst = array.new<float>(NV, 0.0)
+type Days
+    array<float> v
+var array<Days> hist = array.new<Days>()
+if barstate.isfirst
+    for v = 0 to NV - 1
+        sB.push(mk("stop " + (int(v / 2) == 0 ? "none" : str.tostring(stopPct(v)) + "%") + (v % 2 == 0 ? " exit 16:00" : " exit 15:30")))
+    for i = 0 to 12
+        hist.push(Days.new(array.new<float>()))
+var float dayO = na
+var float prevC = na
+var float lastC = na
+var float vN = 0.0
+var float vD = 0.0
+float cost = 4 * TK
+if timeframe.period == "30" and barstate.isconfirmed and hm >= 570 and hm < 960
+    int slot = int((hm - 570) / 30)
+    if slot == 0
+        prevC := lastC
+        dayO := open
+        vN := 0
+        vD := 0
+        for v = 0 to NV - 1
+            dd0.set(v, 0)
+    vN += hlc3 * volume
+    vD += volume
+    float vw = vN / math.max(vD, 1)
+    array<float> h = hist.get(slot).v
+    bool ready = h.size() == 14 and not na(prevC)
+    float sg = ready ? h.avg() : na
+    float ub = math.max(dayO, prevC) * (1 + sg)
+    float lb = math.min(dayO, prevC) * (1 - sg)
+    for v = 0 to NV - 1
+        int d = dd0.get(v)
+        int last = v % 2 == 0 ? 12 : 11
+        if d != 0
+            float st = ent.get(v) * (1 - d * stopPct(v) / 100)
+            if d > 0 ? low <= st : high >= st
+                float px = d > 0 ? math.min(st, open) : math.max(st, open)
+                float pts = (px - ent.get(v)) * d - cost
+                sB.get(v).add(pts / dayO * 1000, pts * USD, hy)
+                worst.set(v, math.min(worst.get(v), pts * USD))
+                dd0.set(v, 0)
+                d := 0
+        if ready
+            int want = d
+            if slot >= last
+                want := 0
+            else if close > ub and close > vw
+                want := 1
+            else if close < lb and close < vw
+                want := -1
+            else if d > 0 and close < math.max(ub, vw) or d < 0 and close > math.min(lb, vw)
+                want := 0
+            if want != d
+                if d != 0
+                    float pts = (close - ent.get(v)) * d - cost
+                    sB.get(v).add(pts / dayO * 1000, pts * USD, hy)
+                    worst.set(v, math.min(worst.get(v), pts * USD))
+                dd0.set(v, want)
+                ent.set(v, close)
+    h.push(math.abs(close / dayO - 1))
+    if h.size() > 14
+        h.shift()
+    lastC := close
+var int t0 = time
+varip bool done = false
+if (barstate.islastconfirmedhistory or barstate.islast) and not done
+    done := true
+    string o = "L2B LAB3 " + syminfo.ticker + " " + str.format_time(t0, "yyyy-MM-dd") + " to " + str.format_time(time, "yyyy-MM-dd")
+    for v = 0 to NV - 1
+        o += "\n" + sB.get(v).txt() + " worst" + str.tostring(worst.get(v), "#")
+    log.info(o)
