@@ -92,6 +92,7 @@ A 1-minute bar does not say in which order its prices traded. Every doubt counts
 - A resting limit, entry or target, needs price one tick through it. It fills at its price, never better.
 - An entry that arrives with price already past it executes at the next open plus slippage, never worse than its limit.
 - Stop and target in one bar: stop. Entry and stop in one bar: loss. A target in a bar that filled an entry does not count.
+- A first target and the breakeven stop it creates in one bar: the rest goes out at that stop.
 - Stops fill at the stop or the bar's open, whichever is worse, plus slippage.
 - Orders die after 90 minutes, when the strategy withdraws the setup, or when a newer setup arrives before any fill.
   A filled target cancels the remaining ladder limits.
@@ -120,8 +121,9 @@ A 1-minute bar does not say in which order its prices traded. Every doubt counts
 - **out-of-sample**: the last 30% of days. Nothing is fitted anywhere, so this checks stability over time.
 - **walk-forward, best so far**: what you would have made by always switching to the variant that looked best up to then.
 - **deflated Sharpe**: probability that the result is better than the luckiest of N worthless variants. Below 0.95 is not proof.
-- **Verdict**, fixed in code: under 100 trades = not enough to tell. "Edge holds" needs a CI above zero, a positive
-  out-of-sample and a deflated Sharpe of 0.95. Everything else is "no proven edge" or "loses money".
+- **Verdict**, fixed in code: under 250 trading days or under 100 trades = not enough to tell, whatever the numbers
+  look like. "Edge holds" needs a CI above zero, a positive out-of-sample and a deflated Sharpe of 0.95. Everything
+  else is "no proven edge" or "loses money".
 
 Changing settings until the report looks good defeats it. If you do try something, raise `--prior-trials`.
 

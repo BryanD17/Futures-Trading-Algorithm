@@ -10,6 +10,8 @@ final class Stats {
 
     /** Fewer trades than this never get a verdict on the edge. */
     static final int MIN_TRADES = 100;
+    /** Less data than about one year of trading days never gets a verdict on the edge, however many trades it holds. */
+    static final int MIN_DAYS = 250;
     private static final int RESAMPLES = 10_000;
 
     private Stats() {}
@@ -122,7 +124,10 @@ final class Stats {
     }
 
     /** The rule is fixed here, before any multi-year data has been seen. */
-    static String verdict(Summary all, Summary outOfSample, double dsr) {
+    static String verdict(Summary all, Summary outOfSample, double dsr, int tradingDays) {
+        if (tradingDays < MIN_DAYS) {
+            return "NOT ENOUGH DATA TO TELL (" + tradingDays + " trading days, at least " + MIN_DAYS + " needed)";
+        }
         if (all.n() < MIN_TRADES) {
             return "NOT ENOUGH TRADES TO TELL (" + all.n() + " trades, at least " + MIN_TRADES + " needed)";
         }

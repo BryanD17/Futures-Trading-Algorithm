@@ -66,7 +66,7 @@ final class Report {
     String markdown() {
         AccountSim.Result head = results.get(HEADLINE);
         StringBuilder m = new StringBuilder("# V7 backtest: " + b.root + "\n\n");
-        if (days.length < 60) {
+        if (days.length < Stats.MIN_DAYS) {
             m.append("> **").append(days.length).append(" trading days. This checks that the machinery works. It is not evidence of an edge.**\n\n");
         }
         m.append("**Verdict for ").append(HEADLINE.name()).append(" (fixed in advance): ").append(verdict(head)).append("**\n\n");
@@ -187,7 +187,7 @@ final class Report {
     }
 
     private String verdict(AccountSim.Result r) {
-        return Stats.verdict(Stats.summary(r.trades), Stats.summary(part(r, false)), dsr(r));
+        return Stats.verdict(Stats.summary(r.trades), Stats.summary(part(r, false)), dsr(r), days.length);
     }
 
     private int trials() { return results.size() + opt.priorTrials(); }

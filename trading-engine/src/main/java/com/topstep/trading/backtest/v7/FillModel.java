@@ -14,7 +14,8 @@ import java.util.List;
  *       at the limit, never better. Only an entry that arrives with price already past it executes at the
  *       next bar's open plus slippage, as a real marketable limit does;</li>
  *   <li>stop and target in the same bar = stop; stop in the entry bar = stop; a target in a bar that
- *       filled an entry does not count;</li>
+ *       filled an entry does not count; a first target and the breakeven stop it creates in the same bar =
+ *       the rest goes out at that stop;</li>
  *   <li>a stop fills at the stop or the bar's open, whichever is worse, plus slippage;</li>
  *   <li>flat at 14:45 CT and before every session hole, roll or end of data, plus slippage.</li>
  * </ul>
@@ -169,8 +170,9 @@ final class FillModel {
                     if (open == 0) return finish(o, dir, 0, cost, proceeds, "TARGET");
                     if (o.targetHit && first) {
                         stop = Math.max(stop, avg + BREAKEVEN_BUFFER_TICKS * b.tick);
-                        // The bar closed below the new stop after the target traded: it was certainly hit.
-                        if (close <= stop + 1e-9) {
+                        // The bar also traded at the new stop. Whether that was before or after the target is
+                        // unknown, and from here on nothing ends worse than this stop: count it as hit.
+                        if (lo <= stop + 1e-9) {
                             return finish(o, dir, open, cost, proceeds + open * (Math.min(stop, close) - slip), "BREAKEVEN_STOP");
                         }
                     }

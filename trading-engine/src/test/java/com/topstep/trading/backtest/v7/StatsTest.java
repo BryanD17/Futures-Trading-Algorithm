@@ -34,12 +34,14 @@ class StatsTest {
 
     @Test
     void verdicts() {
-        assertThat(Stats.verdict(s(99, 0.5, 0.4, 0.6), s(30, 0.5, 0, 1), 1)).startsWith("NOT ENOUGH TRADES");
-        assertThat(Stats.verdict(s(500, 0.1, -0.05, 0.2), s(150, 0.1, 0, 1), 1)).startsWith("NO PROVEN EDGE");
-        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, -0.1, 0, 1), 1)).startsWith("NO PROVEN EDGE");
-        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, 0.1, 0, 1), 0.5)).startsWith("NO PROVEN EDGE");
-        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, 0.1, 0, 1), 0.97)).startsWith("EDGE HOLDS");
-        assertThat(Stats.verdict(s(500, -0.2, -0.3, -0.1), s(150, 0.1, 0, 1), 0)).startsWith("LOSES MONEY");
+        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, 0.1, 0, 1), 0.97, 249)).as("a good-looking quarter is not evidence")
+                .startsWith("NOT ENOUGH DATA");
+        assertThat(Stats.verdict(s(99, 0.5, 0.4, 0.6), s(30, 0.5, 0, 1), 1, 750)).startsWith("NOT ENOUGH TRADES");
+        assertThat(Stats.verdict(s(500, 0.1, -0.05, 0.2), s(150, 0.1, 0, 1), 1, 750)).startsWith("NO PROVEN EDGE");
+        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, -0.1, 0, 1), 1, 750)).startsWith("NO PROVEN EDGE");
+        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, 0.1, 0, 1), 0.5, 750)).startsWith("NO PROVEN EDGE");
+        assertThat(Stats.verdict(s(500, 0.2, 0.05, 0.3), s(150, 0.1, 0, 1), 0.97, 750)).startsWith("EDGE HOLDS");
+        assertThat(Stats.verdict(s(500, -0.2, -0.3, -0.1), s(150, 0.1, 0, 1), 0, 750)).startsWith("LOSES MONEY");
     }
 
     private static Stats.Summary s(int n, double mean, double lo, double hi) {
