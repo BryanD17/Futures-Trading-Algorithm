@@ -59,6 +59,10 @@ class LadderHarness {
         int rejectStops, rejectEntries, failCancels, failMarket;
         boolean snapshotDown;
         boolean acceptButThrow;
+        /** Money in minus out over every fill, in points x contracts: the truth realized P&L must match when flat. */
+        double cash;
+        /** Non-null: the position the broker still SHOWS (its view lags behind the fills). */
+        BrokerPosition stale;
 
         private String rest(int type, OrderSide side, int qty, double px, OrderListener l) {
             String oid = String.valueOf(id++);
@@ -120,6 +124,7 @@ class LadderHarness {
                 orders.add(new BrokerOrder(r.id, SYM, "C", r.type, r.side, r.left, stop ? r.price : Double.NaN,
                         stop ? Double.NaN : r.price));
             }
+            if (stale != null) return new BrokerSnapshot(List.of(stale), orders);
             return new BrokerSnapshot(position == 0 ? List.of()
                     : List.of(new BrokerPosition(SYM, "C", position > 0, Math.abs(position), average)), orders);
         }
@@ -130,6 +135,7 @@ class LadderHarness {
                 average = (average * Math.abs(position) + px * qty) / (Math.abs(position) + qty);
             }
             position += signed;
+            cash -= signed * px;
             if (position == 0) average = 0;
         }
 
@@ -149,6 +155,14 @@ class LadderHarness {
         }
 
         /** The market trades at {@code px}: everything it touches fills. */
+        /** Fill every resting order of this kind at px without delivering anything. */
+        void fillAll(int type, OrderSide side, double at, double px) {
+            price = px;
+            for (Resting r : new ArrayList<>(book.values())) {
+                if (r.type == type && r.side == side && (Double.isNaN(at) || r.price == at)) fill(r.id, r.left, px);
+            }
+        }
+
         void trade(double px) {
             price = px;
             for (Resting r : new ArrayList<>(book.values())) {
@@ -210,7 +224,7 @@ class LadderHarness {
         });
         ladders = LadderTestAccess.ladders(broker, brackets, exec,
                 new LiveLadderHost(account, exec, bus, (s, p) -> { }, (s, b) -> { },
-                        (s, why) -> unfilled.add(why), (s, pnl) -> { }, (s, why) -> critical.add(why)), store, () -> now);
+                        (s, why) -> unfilled.add(why), (s, pnl) -> { }, (s, why) -> critical.add(why)), new com.topstep.trading.execution.OrderStore(store), () -> now);
     }
 
     /** LONG 3 @ 30004, 2 @ 30000, 1 @ 29996, stop 29982, T1 30030, final 30060. */
@@ -240,6 +254,15 @@ class LadderHarness {
         assertThat(broker.stops(OrderSide.BUY)).as("buy stops, " + state).isEqualTo(Math.max(0, -pos));
         Position p = account.getPosition(SYM);
         assertThat(p == null ? 0 : p.getQuantity()).as("engine position, " + state).isEqualTo(pos);
+    }
+
+    /** Flat everywhere, nothing resting, and every filled contract booked exactly once. */
+    void flatAndBooked() {
+        check();
+        assertThat(broker.position).as("%s", broker.ops).isZero();
+        assertThat(broker.book).as("%s", broker.ops).isEmpty();
+        assertThat(account.getRealizedPnL()).as("booked == cash, " + broker.ops)
+                .isCloseTo(broker.cash * 2, org.assertj.core.data.Offset.offset(1e-6));
     }
 
     void passSeconds(int s) { now += s * 1000L; ladders.poll(); settle(); }

@@ -18,10 +18,6 @@ import com.topstep.trading.event.StrategySignalEvent;
 import com.topstep.trading.risk.RiskConfig;
 import com.topstep.trading.strategy.TradeTier;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -30,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -111,23 +108,24 @@ public final class LadderEntryManager {
     private final BracketOrderManager brackets;
     private final ExecutionEngine execution;
     private final Host host;
-    private final Path store;
+    private final OrderStore store;
     private final LongSupplier clock;
     private final Object lock = new Object();
+    private volatile Function<Instant, String> entryBlock = t -> null;
     private final Map<String, Ladder> active = new ConcurrentHashMap<>();
     /** Order id -> single-limit entry that filled in parts. */
     private final Map<String, Ladder> takenOver = new ConcurrentHashMap<>();
     /** Orders of a previous run that could not be cancelled yet. */
     private final Set<String> leftovers = ConcurrentHashMap.newKeySet();
 
-    /** @param store file that remembers resting order ids, so a crash cannot orphan them */
+    /** @param store remembers resting order ids, so a crash cannot orphan them */
     public LadderEntryManager(BracketBroker broker, BracketOrderManager brackets, ExecutionEngine execution,
-                              Host host, Path store) {
+                              Host host, OrderStore store) {
         this(broker, brackets, execution, host, store, System::currentTimeMillis);
     }
 
-    LadderEntryManager(BracketBroker broker, BracketOrderManager brackets, ExecutionEngine execution,
-                       Host host, Path store, LongSupplier clock) {
+    public LadderEntryManager(BracketBroker broker, BracketOrderManager brackets, ExecutionEngine execution,
+                       Host host, OrderStore store, LongSupplier clock) {
         this.broker = broker;
         this.brackets = brackets;
         this.execution = execution;
@@ -135,7 +133,15 @@ public final class LadderEntryManager {
         this.store = store;
         this.clock = clock;
         brackets.setRestingEntryCanceller(this::cancelForExit);
+        brackets.setEntryWorking((symbol, side) -> {
+            Ladder l = active.get(symbol);
+            return l != null && l.plan.side() == side;
+        });
+        brackets.setOrderStore(store);
     }
+
+    /** @param f reason why no entry may fill at this time, or null; asked on every {@link #poll} */
+    public void setEntryBlock(Function<Instant, String> f) { this.entryBlock = f; }
 
     /** Hold this while closing positions, so that no fill is booked half way through. */
     public Object lock() { return lock; }
@@ -420,6 +426,7 @@ public final class LadderEntryManager {
     public void poll() {
         cancelLeftovers();
         brackets.recheckRefusedStops();
+        brackets.recheckReversed();
         long now = clock.getAsLong();
         Instant t = Instant.ofEpochMilli(now);
         for (Ladder l : active.values()) {
@@ -429,6 +436,8 @@ public final class LadderEntryManager {
                 close(l, "entry.ladder.ttlMinutes passed", true);
             } else if (RiskConfig.inNoEntryBlock(t)) {
                 close(l, "14:45-17:00 CT no-entry block", true);
+            } else if (entryBlock.apply(t) instanceof String why) {
+                close(l, why, true);
             } else if (now - l.syncedAt >= SYNC_MS) {
                 syncWithBroker(l);
             }
@@ -521,13 +530,7 @@ public final class LadderEntryManager {
      * filled in the meantime is adopted with a stop by {@link BracketOrderManager#reconcileOnStartup}.
      */
     public void recoverOnStartup() {
-        if (!Files.exists(store)) return;
-        try {
-            for (String id : Files.readAllLines(store)) if (!id.isBlank()) leftovers.add(id.trim());
-        } catch (IOException e) {
-            EngineTelemetry.error("LadderEntryManager.recover", e);
-            System.err.println("[LADDER] ERROR cannot read " + store + ": " + e.getMessage() + " — check resting orders by hand");
-        }
+        leftovers.addAll(store.entries());
         for (int i = 0; i < CLOSE_ATTEMPTS && !leftovers.isEmpty(); i++) cancelLeftovers();
     }
 
@@ -542,19 +545,6 @@ public final class LadderEntryManager {
         for (Ladder l : active.values()) {
             for (Rung r : l.rungs) if (r.id != null && !r.done) ids.add(r.id);
         }
-        try {
-            if (ids.isEmpty()) {
-                Files.deleteIfExists(store);
-                return;
-            }
-            Files.createDirectories(store.toAbsolutePath().getParent());
-            Path tmp = store.resolveSibling(store.getFileName() + ".tmp");
-            Files.write(tmp, ids);
-            Files.move(tmp, store, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            EngineTelemetry.error("LadderEntryManager.persist", e);
-            System.err.println("[LADDER] ERROR cannot write " + store + ": " + e.getMessage()
-                    + " — a crash now would leave resting limits behind");
-        }
+        store.replaceEntries(ids);
     }
 }

@@ -2,7 +2,6 @@ package com.topstep.trading.execution;
 
 import com.topstep.trading.connector.BracketBroker;
 
-import java.nio.file.Path;
 import java.util.function.LongSupplier;
 
 /** Opens the clock / backoff test hooks of this package to the LIVE wiring tests. */
@@ -17,7 +16,7 @@ public final class LadderTestAccess {
     }
 
     public static LadderEntryManager ladders(BracketBroker broker, BracketOrderManager brackets, ExecutionEngine exec,
-                                             LadderEntryManager.Host host, Path store, LongSupplier clock) {
+                                             LadderEntryManager.Host host, OrderStore store, LongSupplier clock) {
         return new LadderEntryManager(broker, brackets, exec, host, store, clock);
     }
 }

@@ -67,6 +67,20 @@ public final class AdvisorChain {
         feed("AdvisorChain.seedDaily", a -> a.seedDaily(completedDay));
     }
 
+    /** First reason of an ACTIVE advisor why no resting entry may fill now; null = none. Never throws. */
+    public String entryBlock(java.time.Instant now) {
+        for (SignalAdvisor a : advisors) {
+            try {
+                if (modes.apply(a.name()) != SignalAdvisor.Mode.ACTIVE) continue;
+                String why = a.entryBlock(now);
+                if (why != null) return a.name() + ": " + why;
+            } catch (RuntimeException e) {
+                EngineTelemetry.error("AdvisorChain.entryBlock", e);
+            }
+        }
+        return null;
+    }
+
     private void feed(String site, Consumer<SignalAdvisor> call) {
         for (SignalAdvisor a : advisors) {
             try {

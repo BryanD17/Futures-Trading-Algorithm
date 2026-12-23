@@ -186,6 +186,9 @@ public class LiveEngineRunner {
     // Balance represents P&L accumulated since account creation
     private final boolean isExpressAccount;
     private final TopstepCredentials credentials;
+    private final Clock clock;
+    /** Ids of the orders this engine placed (crash recovery). */
+    private final java.nio.file.Path orderStore;
     /** start() entered and not yet running (history loading). */
     private final AtomicBoolean starting = new AtomicBoolean(false);
     /** Why start() failed; null while it has not. */
@@ -216,16 +219,34 @@ public class LiveEngineRunner {
      * Create a new LIVE engine with custom configuration.
      */
     public LiveEngineRunner(double startingBalance, RiskLimits riskLimits) {
+        this(startingBalance, riskLimits, enabledCredentials(), null, Clock.systemUTC(),
+                java.nio.file.Path.of(System.getProperty("user.home"), "topstep-trading", "engine-orders.txt"));
+    }
+
+    private static TopstepCredentials enabledCredentials() {
         // V7 H5: off unless live.enabled=true, checked before any credential
         // is read or any connection is attempted.
         LiveTradingDisabledException.requireEnabled();
-
         // Resolve credentials once (system properties / ~/.topstep file / env)
         // so the EXPRESS check and the connector agree on the account.
-        this.credentials = TopstepCredentials.load();
+        return TopstepCredentials.load();
+    }
+
+    /** Tests: the real wiring on a fake broker, a fixed clock and a temporary order store. */
+    LiveEngineRunner(double startingBalance, RiskLimits riskLimits, TradingConnector fake, Clock clock,
+                     java.nio.file.Path orderStore) {
+        this(startingBalance, riskLimits, null, java.util.Objects.requireNonNull(fake), clock, orderStore);
+    }
+
+    private LiveEngineRunner(double startingBalance, RiskLimits riskLimits, TopstepCredentials credentials,
+                             TradingConnector injected, Clock clock, java.nio.file.Path orderStore) {
+        this.credentials = credentials;
+        this.clock = clock;
+        this.orderStore = orderStore;
+        String account = credentials == null ? "TEST" : credentials.accountId;
 
         // Express Funded Accounts start at $0
-        this.isExpressAccount = credentials.accountId.toUpperCase().contains("EXPRESS");
+        this.isExpressAccount = account.toUpperCase().contains("EXPRESS");
 
         // For Express accounts, override starting balance to $0
         // Express accounts track P&L from zero, not from a funded amount
@@ -244,7 +265,7 @@ public class LiveEngineRunner {
         }
 
         // Initialize trading components
-        this.connector = createConnector();
+        this.connector = injected != null ? injected : createConnector();
         this.executionEngine = new ExecutionEngine(accountState);
         this.executionEngine.setSimulationEnabled(false); // live mode relies on broker fills only
         this.riskEngine = new PropFirmRiskEngine();
@@ -449,7 +470,7 @@ public class LiveEngineRunner {
         eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
 
         System.out.println("\n" + "!".repeat(60));
-        System.out.println("! LIVE ENGINE INITIALIZED - account " + credentials.accountId + " !");
+        System.out.println("! LIVE ENGINE INITIALIZED - account " + account + " !");
         System.out.println("!".repeat(60));
         System.out.println("  Starting Balance: $" + String.format("%.2f", startingBalance));
         System.out.println("  Daily Loss Limit: $" + String.format("%.2f", riskLimits.getDailyLossLimit()));
@@ -874,12 +895,23 @@ public class LiveEngineRunner {
                             },
                             this::releaseUnexecutedSignal, this::notifyPositionClosed,
                             (symbol, why) -> activateKillSwitch(symbol + ": " + why)),
-                    java.nio.file.Path.of(System.getProperty("user.home"), "topstep-trading", "ladder-orders.txt"));
+                    new com.topstep.trading.execution.OrderStore(orderStore), clock::millis);
+            ladders.setEntryBlock(entryPlanner.advisors()::entryBlock);
         }
         return ladders;
     }
 
-    private void handleStrategySignal(StrategySignalEvent signal) {
+    /** Test hook: ready for signals without {@link #start()} (which runs on the wall clock). */
+    void openForSignals(WarmupGuard.Tracker ready) {
+        this.warmup = ready;
+        this.running.set(true);
+        eventBus.start();
+        ladders();
+    }
+
+    EventBus getEventBusForTest() { return eventBus; }
+
+    void handleStrategySignal(StrategySignalEvent signal) {
         publishSignalDecision(signal, "SIGNAL received");
         // ── WARMUP GUARD (V5 RC-15, deterministic): every required feed live
         // (or timeout + WARN), and the signal's CANDLE time not before the
@@ -894,7 +926,7 @@ public class LiveEngineRunner {
             // vs wall clock — never "no candle for some OTHER symbol".
             Instant ref = signal.getCandleTime() != null
                     ? signal.getCandleTime() : lastCandleTs.get(signal.getSymbol());
-            if (WarmupGuard.isStaleSignal(ref, Instant.now(), STALE_SIGNAL_THRESHOLD_SECONDS)) {
+            if (WarmupGuard.isStaleSignal(ref, clock.instant(), STALE_SIGNAL_THRESHOLD_SECONDS)) {
                 warmupDrop = "WARMUP: stale signal (candle " + ref + " older than "
                         + STALE_SIGNAL_THRESHOLD_SECONDS + "s vs wall clock)";
             }
@@ -999,7 +1031,7 @@ public class LiveEngineRunner {
 
         // An entry whose stop the market has already reached would fill and be stopped out at once.
         double lastPrice = executionEngine.getLastPrice(signal.getSymbol());
-        if (com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
+        if (entryPlanner.settings().ladder() && com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
             String why = "PRICE: last price " + lastPrice + " is already at or beyond the stop " + signal.getStopPrice();
             System.out.println("\n❌ Signal DENIED: " + why);
             publishGate(signal, "PRICE", why, lastPrice, signal.getStopPrice());

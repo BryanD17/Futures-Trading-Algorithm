@@ -39,6 +39,9 @@ class LiveLadderTest {
         assertThat(h.ladders.isActive(SYM)).isFalse();
         assertThat(h.unfilled).isEmpty();
         assertThat(h.closed).hasSize(1);
+        h.flatAndBooked();
+        h.now += 61_000;
+        h.brackets.reconcileWithBroker();
         assertThat(dir.resolve("ladder.txt")).doesNotExist();
     }
 
@@ -313,22 +316,159 @@ class LiveLadderTest {
         assertThat(Files.readAllLines(dir.resolve("ladder.txt"))).isNotEmpty();
         // New process, same broker.
         LadderHarness again = new LadderHarness(dir.resolve("ladder.txt"), h.broker);
-        System.setProperty("entry.ladder.enabled", "true");
-        try {
-            again.ladders.recoverOnStartup();
-            assertThat(again.broker.limits(OrderSide.BUY)).isZero();
-            int placed = again.broker.ops.size();
-            again.brackets.reconcileOnStartup();
-            assertThat(again.broker.ops).as("both ladder stops are kept as they are").hasSize(placed);
-        } finally {
-            System.clearProperty("entry.ladder.enabled");
-        }
+        again.ladders.recoverOnStartup();
+        assertThat(again.broker.limits(OrderSide.BUY)).isZero();
+        int placed = again.broker.ops.size();
+        again.brackets.reconcileOnStartup();
+        assertThat(again.broker.ops).as("both ladder stops are kept as they are").hasSize(placed);
         again.check();
         assertThat(again.broker.position).isEqualTo(5);
-        assertThat(dir.resolve("ladder.txt")).doesNotExist();
+        assertThat(Files.readAllLines(dir.resolve("ladder.txt"))).allMatch(l -> l.startsWith("EXIT "));
         again.trade(29982);
         assertThat(again.broker.position).isZero();
         assertThat(again.closed).hasSize(1);
+    }
+
+    private LadderHarness allIn(String file) {
+        LadderHarness x = new LadderHarness(dir.resolve(file));
+        x.broker.price = 30012;
+        x.submit(longPlan());
+        x.trade(30004);
+        x.trade(30000);
+        x.trade(29996);
+        assertThat(x.broker.position).isEqualTo(6);
+        return x;
+    }
+
+    /** T1 and every stop fill before the first callback: the account is short 3 and must be flat right away. */
+    @Test void stopAndTargetInOnePollEndsFlat() {
+        for (int seed = 0; seed < 200; seed++) {
+            LadderHarness x = allIn("both" + seed);
+            Random r = new Random(seed);
+            boolean targetFirst = seed % 2 == 0;
+            if (targetFirst) x.broker.fillAll(1, OrderSide.SELL, 30030, 30030);
+            x.broker.fillAll(4, OrderSide.SELL, Double.NaN, 29980);
+            if (!targetFirst) x.broker.fillAll(1, OrderSide.SELL, 30030, 30030);
+            x.broker.price = 29980;
+            assertThat(x.broker.position).isEqualTo(-3);
+            x.broker.deliver(r);
+            x.flatAndBooked();
+            assertThat(x.account.getTradesToday()).isEqualTo(1);
+            assertThat(x.closed).hasSize(1);
+            x.passSeconds(6);
+            x.passSeconds(6);
+            x.flatAndBooked();
+        }
+    }
+
+    @Test void aLaggingViewStillFindsTheReversalAndClosesItOnce() {
+        LadderHarness x = allIn("lag");
+        x.broker.stale = new com.topstep.trading.connector.BracketBroker.BrokerPosition(SYM, "C", true, 6, 30001);
+        x.broker.fillAll(1, OrderSide.SELL, 30030, 30030);
+        x.broker.fillAll(4, OrderSide.SELL, Double.NaN, 29980);
+        x.broker.deliver(null);
+        assertThat(x.broker.position).isEqualTo(-3);
+        x.broker.stale = null;
+        x.now += 5_000;
+        x.ladders.poll();
+        x.broker.deliver(null);
+        x.flatAndBooked();
+        x.broker.stale = new com.topstep.trading.connector.BracketBroker.BrokerPosition(SYM, "C", false, 3, 29980);
+        x.ladders.poll();                                           // the view still shows what was just closed
+        x.broker.deliver(null);
+        assertThat(x.broker.position).isZero();
+    }
+
+    @Test void aLargerOppositePositionIsNotOurs() {
+        LadderHarness x = allIn("owner");
+        x.broker.fillAll(4, OrderSide.SELL, Double.NaN, 29980);
+        x.broker.position = -45;
+        x.broker.deliver(null);
+        assertThat(x.broker.ops).noneMatch(o -> o.startsWith("MARKET"));
+        assertThat(x.broker.position).isEqualTo(-45);
+    }
+
+    @Test void partiallyFilledTargetShrinksTheStopsAtOnce() {
+        LadderHarness x = allIn("part");
+        String t1 = x.broker.book.values().stream().filter(o -> o.type == 1 && o.price == 30030 && o.left > 1)
+                .findFirst().orElseThrow().id;
+        x.broker.price = 30029;
+        x.broker.fill(t1, 1, 30030);
+        x.settle();
+        assertThat(x.broker.stops(OrderSide.SELL)).isEqualTo(5);
+        x.trade(29980);
+        x.flatAndBooked();
+        assertThat(x.account.getTradesToday()).isEqualTo(1);
+    }
+
+    @Test void partiallyFilledStopKeepsTheRestProtected() {
+        LadderHarness x = allIn("partstop");
+        String stop = x.broker.book.values().stream().filter(o -> o.type == 4 && o.left == 3).findFirst().orElseThrow().id;
+        x.broker.price = 29983;
+        x.broker.fill(stop, 1, 29982);
+        x.settle();
+        assertThat(x.broker.position).isEqualTo(5);
+        assertThat(x.broker.limits(OrderSide.SELL)).isZero();
+        x.trade(29981);
+        x.flatAndBooked();
+        assertThat(x.account.getTradesToday()).isEqualTo(1);
+    }
+
+    /** The stops filled, the broker still shows the position and refuses a new stop: selling again would reverse. */
+    @Test void refusedStopOnAStaleViewSellsNothing() {
+        LadderHarness x = allIn("stale");
+        x.broker.stale = new com.topstep.trading.connector.BracketBroker.BrokerPosition(SYM, "C", true, 6, 30001);
+        x.broker.fillAll(4, OrderSide.SELL, Double.NaN, 29980);
+        x.now += 6_000;                                             // past the acknowledgement grace of the stops
+        x.brackets.reconcileWithBroker();
+        assertThat(x.broker.ops).anyMatch(o -> o.startsWith("REJECT")).noneMatch(o -> o.startsWith("MARKET"));
+        x.broker.stale = null;
+        x.now += 6_000;
+        x.ladders.poll();                                           // grace over: the broker is flat, so nothing to flatten
+        x.broker.deliver(null);
+        assertThat(x.broker.ops).noneMatch(o -> o.startsWith("MARKET"));
+        x.flatAndBooked();
+        assertThat(x.closed).hasSize(1);
+    }
+
+    @Test void targetsLeftByACrashAreCancelledOnceTheBrokerIsFlat() {
+        LadderHarness x = allIn("crash");
+        x.broker.callbacks.clear();
+        x.broker.fillAll(4, OrderSide.SELL, Double.NaN, 29980);     // stopped out while the engine was down
+        x.broker.callbacks.clear();
+        x.broker.book.put("9", new LadderHarness.Resting("9", 1, OrderSide.BUY, 2, 29000, null));   // the owner's
+        LadderHarness again = new LadderHarness(dir.resolve("crash"), x.broker);
+        again.ladders.recoverOnStartup();
+        again.brackets.reconcileOnStartup();
+        assertThat(again.broker.book.keySet()).containsExactly("9");
+    }
+
+    @Test void targetsSurviveACrashWhileThePositionIsOpen() {
+        LadderHarness x = allIn("crash2");
+        x.broker.callbacks.clear();
+        LadderHarness again = new LadderHarness(dir.resolve("crash2"), x.broker);
+        again.ladders.recoverOnStartup();
+        again.brackets.reconcileOnStartup();
+        again.check();
+        assertThat(again.broker.limits(OrderSide.SELL)).isEqualTo(6);
+        again.trade(29980);
+        assertThat(again.broker.position).isZero();
+        assertThat(again.broker.book).isEmpty();
+    }
+
+    @Test void anEntryBlockCancelsRestingRungsAndKeepsThePosition() {
+        h.submit(longPlan());
+        h.trade(30004);
+        h.ladders.setEntryBlock(t -> "news: CPI at 08:30 ET");
+        h.passSeconds(5);
+        assertThat(h.broker.limits(OrderSide.BUY)).isZero();
+        assertThat(h.broker.position).isEqualTo(3);
+        LadderHarness flat = new LadderHarness(dir.resolve("blocked"));
+        flat.submit(longPlan());
+        flat.ladders.setEntryBlock(t -> "news: CPI at 08:30 ET");
+        flat.passSeconds(5);
+        flat.passSeconds(5);
+        assertThat(flat.unfilled).singleElement().asString().contains("CPI");
     }
 
     @Test void singleLimitFillingInPartsIsTakenOver() {
@@ -395,6 +535,14 @@ class LiveLadderTest {
                 case 2 -> x.broker.failCancels = r.nextInt(2);
                 case 3 -> { if (r.nextInt(5) == 0) x.ladders.cancel(SYM, "engine paused", true); }
                 case 4 -> { x.now += r.nextInt(20_000); x.ladders.poll(); }
+                case 6 -> {   // part of a target or stop fills
+                    var o = x.broker.book.values().stream().filter(b -> b.side == OrderSide.SELL && b.left > 1)
+                            .skip(r.nextInt(3)).findFirst();
+                    if (o.isPresent() && Math.abs(o.get().price - x.broker.price) < 12) {
+                        x.broker.price = o.get().price + (o.get().type == 4 ? 0.25 : -0.25);
+                        x.broker.fill(o.get().id, 1, o.get().price);
+                    }
+                }
                 case 5 -> x.brackets.reconcileWithBroker();
                 default -> x.broker.trade(x.broker.price + (r.nextInt(41) - 21) / 2.0 * (r.nextInt(8) == 0 ? 3 : 1));
             }
@@ -415,8 +563,7 @@ class LiveLadderTest {
         x.now += 2 * 3_600_000;
         for (int i = 0; i < 3; i++) { x.now += 6_000; x.ladders.poll(); x.broker.deliver(r); }
         x.check();
-        assertThat(x.broker.position).isZero();
-        assertThat(x.broker.book).isEmpty();
+        x.flatAndBooked();
         assertThat(x.ladders.isActive(SYM)).isFalse();
         assertThat(x.closed.size() + x.unfilled.size()).as("strategy released exactly once").isEqualTo(1);
         assertThat(x.account.getTradesToday()).isEqualTo(x.closed.size());

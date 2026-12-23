@@ -209,6 +209,7 @@ public class SimEngineRunner {
                 chartEngine.onCandle(candle);
                 entryPlanner.advisors().onCandle(candle);
                 strategyContext.setCurrentTime(candle.getTimestamp());
+                cancelBlockedLadders(candle);
                 executionEngine.onNewCandle(candle);
                 publishSetupDecision(candle);
                 // AGENT-05 (DIAGNOSIS §5): multi mode never ran the account
@@ -427,6 +428,7 @@ public class SimEngineRunner {
             strategyContext.setCurrentTime(candle.getTimestamp());
 
             // Process through execution engine first (fills, stops, targets)
+            cancelBlockedLadders(candle);
             executionEngine.onNewCandle(candle);
 
             // Feed to strategy (only if not paused). The signal inherits
@@ -466,8 +468,14 @@ public class SimEngineRunner {
                 signal.getSymbol(), 0.0, false, java.time.Instant.now()));
     }
 
+    /** V7: an active advisor (news) may forbid entries to fill at this time. */
+    private void cancelBlockedLadders(Candle candle) {
+        String why = entryPlanner.advisors().entryBlock(candle.getTimestamp());
+        if (why != null) executionEngine.cancelLadders(why);
+    }
+
     /** V7: advisors + entry ladder; returns the approved order untouched while every V7 key is off. */
-    private final com.topstep.trading.entry.EntryPlanner entryPlanner = new com.topstep.trading.entry.EntryPlanner();
+    private volatile com.topstep.trading.entry.EntryPlanner entryPlanner = new com.topstep.trading.entry.EntryPlanner();
 
     private void handleStrategySignal(StrategySignalEvent signal) {
         publishSignalDecision(signal, "SIGNAL received");
@@ -519,7 +527,7 @@ public class SimEngineRunner {
 
         // An entry whose stop the market has already reached would fill and be stopped out at once.
         double lastPrice = executionEngine.getLastPrice(signal.getSymbol());
-        if (com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
+        if (entryPlanner.settings().ladder() && com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
             String why = "PRICE: last price " + lastPrice + " is already at or beyond the stop " + signal.getStopPrice();
             System.out.println("\n❌ Signal DENIED: " + why);
             publishGate(signal, "PRICE", why, lastPrice, signal.getStopPrice());
@@ -756,6 +764,8 @@ public class SimEngineRunner {
         WarmupGuard.Tracker w = warmup;
         return w != null && w.poll();
     }
+
+    void setEntryPlannerForTest(com.topstep.trading.entry.EntryPlanner p) { this.entryPlanner = p; }
 
     /** Test hook: the runner's bus (synthetic-signal integration test). */
     EventBus getEventBusForTest() {
