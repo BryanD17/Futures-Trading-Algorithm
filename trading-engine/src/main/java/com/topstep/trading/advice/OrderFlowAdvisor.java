@@ -47,12 +47,12 @@ public final class OrderFlowAdvisor implements SignalAdvisor {
         OrderFlowSnapshot flow = read.get();
         double ratio = flow.deltaRatio();
         Map<String, Double> f = new TreeMap<>();
-        f.put("of.deltaRatio", ratio);
-        f.put("of.divergence", flow.divergence() ? 1.0 : 0.0);
-        f.put("of.absorption", flow.absorption() ? 1.0 : 0.0);
-        f.put("of.volume", (double) flow.volume());
-        f.put("of.ageSeconds", flow.ageSeconds());
-        if (!Double.isNaN(flow.cumDelta())) f.put("of.cumDelta", flow.cumDelta());
+        f.put("orderflow.deltaRatio", ratio);
+        f.put("orderflow.divergence", flow.divergence() ? 1.0 : 0.0);
+        f.put("orderflow.absorption", flow.absorption() ? 1.0 : 0.0);
+        f.put("orderflow.volume", (double) flow.volume());
+        f.put("orderflow.ageSeconds", flow.ageSeconds());
+        if (!Double.isNaN(flow.cumDelta())) f.put("orderflow.cumDelta", flow.cumDelta());
 
         double withTrade = setup.isLong() ? ratio : -ratio;
         if (withTrade > -OrderFlowTracker.CLEAR_DELTA_RATIO) return Advice.pass(name(), "delta not against", f);

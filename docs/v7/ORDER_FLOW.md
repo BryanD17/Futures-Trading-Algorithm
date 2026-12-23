@@ -31,10 +31,10 @@ extreme lies by construction. An extreme beyond the stop is a broken level and c
 
 | Feature | |
 |---|---|
-| `of.deltaRatio` | -1 (all sellers) to +1 (all buyers), not flipped for shorts |
-| `of.volume`, `of.ageSeconds` | contracts in the window; age of the newest trade |
-| `of.divergence`, `of.absorption` | 1 or 0, in favour of the trade |
-| `of.cumDelta` | delta since 18:00 ET. **Left out unless the data covers the whole session**, so live it needs a stream that has run unbroken since 18:00 |
+| `orderflow.deltaRatio` | -1 (all sellers) to +1 (all buyers), not flipped for shorts |
+| `orderflow.volume`, `orderflow.ageSeconds` | contracts in the window; age of the newest trade |
+| `orderflow.divergence`, `orderflow.absorption` | 1 or 0, in favour of the trade |
+| `orderflow.cumDelta` | delta since 18:00 ET. **Left out unless the data covers the whole session**, so live it needs a stream that has run unbroken since 18:00 |
 
 **No opinion** (pass, no features): no trade in the window, or data not unbroken over the last 10 windows (10 minutes
 by default). That includes start-up, any reconnect, an unreadable trade, and more than 262,144 trades in the lookback.
@@ -65,12 +65,42 @@ limit fill minutes later. And while a connection dies silently, up to 30 s pass 
   [third-party client](https://hunter547.github.io/TopstepX-API). One trade or an array are both accepted.
 - **Whether `type` is the aggressor.** The official enum says Buy / Sell without saying whose side; that same client
   calls 0 "Bid" and 1 "Ask", which could mean the opposite. If it is inverted, the advisor shrinks the wrong
-  trades. Check: type 0 trades should print at the best ask, and price should tend to rise while `of.deltaRatio` is positive.
+  trades. See the check below.
 - The exact shape of a subscribe reply.
 
+### Aggressor check (do this before `ACTIVE`)
+
+`config/profiles/practice.properties` ships with `advisor.orderflow.mode=SHADOW` for this reason: in `SHADOW` the stream
+runs and the features are logged, but no trade is changed.
+
+1. Run the engine on the practice account during regular hours (09:30 to 16:00 ET) with the mode at `SHADOW`.
+2. Wait for the line `[orderflow] market hub live`. If it never comes, the subscribe call or reply differs from what
+   is assumed above: the log says `trades refused` or `subscription not confirmed`. Stay in `SHADOW` and report it.
+3. Wait for `[orderflow] aggressor check MNQ: 'type' matched the tick rule on N% of 2000 price-changing trades`. The
+   stream compares every trade that changed the price with the tick rule (a trade above the previous price was most
+   likely started by a buyer). It appears once per connection and symbol, within minutes in a busy market.
+   - **60% or more**: `type` is the aggressor, as assumed.
+   - **Below 50%**: it is logged as an error with the word `INVERTED`. Do not switch to `ACTIVE`; the mapping in
+     `MarketHubStream.print` has to be swapped first.
+   - **In between**: no verdict. Look at two or three more connections (restart, or other days) before deciding.
+4. Only after a clear pass on at least two different days set `advisor.orderflow.mode=ACTIVE` in
+   `~/topstep-trading/engine.properties`.
+
+The tick rule is a rough yardstick, not a measurement of the truth; the thresholds above are deliberately far apart.
+
 Reactions: a drop, 30 s of silence, a 429 or a revoked token leads to a reconnect with backoff (1 to 60 s, at least 60 s
-after a 429) with the token and contract ids asked for again. A replaced session stops the stream until the engine
-restarts, because reconnecting would cut off the other program in turn.
+after a 429) with the token and contract ids asked for again.
+
+**A replaced session stops the stream until the engine restarts**, because reconnecting would cut off the other
+program in turn and the two would fight. This happens when anything else logs in to the API with the same account and
+opens market data: a second copy of the engine, a script, a third-party tool. The log then shows an error starting
+`ORDER FLOW IS OFF`, repeated every 5 minutes for as long as it lasts, and every decision carries the advisor reason
+`no or stale order flow`. Trading goes on without the order-flow layer. To fix it, close the other program and restart
+the engine.
+
+**Wiring.** The engine has to call `MarketHubStream.startIfEnabled(token, contracts)` once it is logged in, and close
+the result on shutdown. That call belongs to the runner (packages 01/02) and is not part of this package; until it
+exists, no connection is opened and the advisor passes every setup with `no or stale order flow`.
 
 The token is part of the URL. No URL or exception text is logged. Never run the engine with
 `-Djdk.httpclient.HttpClient.log` set: that JDK switch prints request URLs.
@@ -106,6 +136,6 @@ try (var csv = DatabentoTradesCsv.open(path, "MNQ.c.0", rangeStart)) {
 going by its fields, so the example above is about 48 MB a day or 12 GB a year. Ask `metadata.get_cost` (free) for the
 exact range first, and use a batch download: a repeated streaming request is billed again. Start with a month, or only
 the hours around known setups (each needs the 10 minutes before the decision, and the session from 18:00 ET if
-`of.cumDelta` matters).
+`orderflow.cumDelta` matters).
 **Comparability.** Historical and live trades come from different feeds that may stamp and group trades differently, and
 the live network delay is not in the history. A backtest result therefore does not carry over exactly.

@@ -37,9 +37,9 @@ class OrderFlowAdvisorTest {
         Advice a = advisor.advise(setup("MNQ", OrderSide.BUY));
         assertThat(a.sizeMultiplier()).isEqualTo(0.5);
         assertThat(a.skip()).isFalse();
-        assertThat(a.features()).containsEntry("of.deltaRatio", -0.2).containsEntry("of.volume", 200.0)
-                .containsEntry("of.cumDelta", -40.0).containsEntry("of.divergence", 0.0)
-                .containsEntry("of.absorption", 0.0).containsKey("of.ageSeconds");
+        assertThat(a.features()).containsEntry("orderflow.deltaRatio", -0.2).containsEntry("orderflow.volume", 200.0)
+                .containsEntry("orderflow.cumDelta", -40.0).containsEntry("orderflow.divergence", 0.0)
+                .containsEntry("orderflow.absorption", 0.0).containsKey("orderflow.ageSeconds");
         assertThat(advisor.advise(setup("MNQ", OrderSide.SELL)).sizeMultiplier()).isEqualTo(1);
         flow(200, 120);
         assertThat(advisor.advise(setup("MNQ", OrderSide.SELL)).sizeMultiplier()).isEqualTo(0.5);
@@ -65,7 +65,7 @@ class OrderFlowAdvisorTest {
         }
         Advice a = advisor.advise(setup("MNQ", OrderSide.BUY));
         assertThat(a.sizeMultiplier()).isEqualTo(1);
-        assertThat(a.features()).containsEntry("of.deltaRatio", -1.0).containsEntry("of.divergence", 1.0);
+        assertThat(a.features()).containsEntry("orderflow.deltaRatio", -1.0).containsEntry("orderflow.divergence", 1.0);
     }
 
     @Test

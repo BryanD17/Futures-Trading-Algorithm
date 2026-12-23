@@ -34,7 +34,7 @@ class MarketHubStreamTest {
     private static final String MNQ = "CON.F.US.MNQ.Z26";
     private static final String MES = "CON.F.US.MES.Z26";
     private static final MarketHubStream.Timing FAST = new MarketHubStream.Timing(Duration.ofSeconds(5), Duration.ofSeconds(5),
-            Duration.ofMillis(100), Duration.ofMillis(20), Duration.ofMillis(100), Duration.ofMillis(600));
+            Duration.ofMillis(100), Duration.ofMillis(20), Duration.ofMillis(100), Duration.ofMillis(600), Duration.ofMillis(150));
 
     private final Map<String, OrderFlowTracker> trackers = new ConcurrentHashMap<>();
     private final List<String> logs = new CopyOnWriteArrayList<>();
@@ -153,7 +153,7 @@ class MarketHubStreamTest {
     @Test
     void silentConnectionIsGivenUp() throws Exception {
         start(new MarketHubStream.Timing(Duration.ofSeconds(5), Duration.ofMillis(300), Duration.ofMillis(100),
-                Duration.ofMillis(20), Duration.ofMillis(100), Duration.ofMillis(600)), Map.of("MNQ", () -> MNQ));
+                Duration.ofMillis(20), Duration.ofMillis(100), Duration.ofMillis(600), Duration.ofMinutes(5)), Map.of("MNQ", () -> MNQ));
         hub.next().accept(1);
         hub.next();
         assertThat(logs).anyMatch(l -> l.contains("silent for"));
@@ -169,6 +169,7 @@ class MarketHubStreamTest {
         await("replaced", () -> stream.state() == REPLACED);
         assertThat(trackers.get("MNQ").isDown()).isTrue();
         assertThat(hub.quietFor(400)).isTrue();
+        await("said again while it stays off", () -> logs.stream().filter(l -> l.contains("ORDER FLOW IS OFF")).count() >= 3);
         stream.start();
         c = hub.next();
         c.take();
@@ -212,6 +213,33 @@ class MarketHubStreamTest {
         await("trade", () -> volume("MNQ") == 5);
         c.send(event(MNQ, "{\"price\":\"?\"}") + event(MNQ, trade(0, 2)));
         await("restarted", () -> volume("MNQ") == 2);
+    }
+
+    private void aggressorSample(FakeHub.Connection c, boolean buyersOnUpticks) throws Exception {
+        for (int i = 0, sent = 0; sent <= MarketHubStream.AGGRESSOR_SAMPLE; i++) {
+            StringBuilder batch = new StringBuilder("[");
+            for (int k = 0; k < 200; k++, sent++) {
+                boolean up = sent % 2 == 0;
+                batch.append(k == 0 ? "" : ",").append("{\"price\":").append(up ? 25000.5 : 25000.25)
+                        .append(",\"timestamp\":\"").append(START.plusMillis(sent + 1)).append("\",\"type\":")
+                        .append(up == buyersOnUpticks ? 0 : 1).append(",\"volume\":1}");
+            }
+            c.send(event(MNQ, batch.append("]").toString()));
+        }
+    }
+
+    @Test
+    void reportsWhetherTypeBehavesLikeTheAggressor() throws Exception {
+        start();
+        var c = hub.next();
+        c.accept(1);
+        aggressorSample(c, true);
+        await("confirmed", () -> logs.stream().anyMatch(l -> l.contains("aggressor check MNQ: 'type' matched the tick rule on 100%")));
+        c.drop();
+        c = hub.next();
+        c.accept(1);
+        aggressorSample(c, false);
+        await("inverted", () -> logs.stream().anyMatch(l -> l.contains("only 0%") && l.contains("INVERTED")));
     }
 
     @Test

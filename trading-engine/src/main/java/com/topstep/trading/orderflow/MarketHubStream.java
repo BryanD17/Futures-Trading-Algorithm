@@ -52,9 +52,10 @@ public final class MarketHubStream implements AutoCloseable {
     public enum State { STOPPED, CONNECTING, LIVE, RETRYING, REPLACED }
 
     /** {@code serverTimeout} and {@code ping} are the SignalR defaults; {@code tooMany} follows HTTP 429. */
-    record Timing(Duration connect, Duration serverTimeout, Duration ping, Duration backoffMin, Duration backoffMax, Duration tooMany) {
+    record Timing(Duration connect, Duration serverTimeout, Duration ping, Duration backoffMin, Duration backoffMax, Duration tooMany,
+                  Duration replacedReminder) {
         static final Timing DEFAULT = new Timing(Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofSeconds(15),
-                Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ofSeconds(60));
+                Duration.ofSeconds(1), Duration.ofSeconds(60), Duration.ofSeconds(60), Duration.ofMinutes(5));
     }
 
     private static final Logger log = LoggerFactory.getLogger(MarketHubStream.class);
@@ -62,6 +63,11 @@ public final class MarketHubStream implements AutoCloseable {
     private static final char RECORD_SEPARATOR = 0x1e;
     private static final int MAX_BUFFER = 8 * 1024 * 1024;
     private static final int MARKET_DATA_SESSION_REPLACED = 4;
+    private static final String REPLACED_MESSAGE = "ORDER FLOW IS OFF: another TopstepX API session (a second engine, script or tool "
+            + "logged in with this account) took over the market data. Close the other program, then restart this engine. "
+            + "Until then every setup passes the order-flow advisor unchanged";
+    /** Price-changing trades compared with the tick rule before the aggressor check is reported. */
+    static final int AGGRESSOR_SAMPLE = 2000;
 
     private final Callable<String> url;
     private final Callable<String> token;
@@ -82,6 +88,7 @@ public final class MarketHubStream implements AutoCloseable {
     private boolean closed;
     private int failures;
     private String revokedToken;
+    private long replacedSaid;
 
     /**
      * @param url       market hub address
@@ -216,8 +223,8 @@ public final class MarketHubStream implements AutoCloseable {
     private synchronized void replaced(Session s) {
         if (closed || s != current) return;
         drop(State.REPLACED);
-        EngineTelemetry.error("MarketHubStream.replaced",
-                "another API session took over the market data; order flow is off until the engine restarts");
+        replacedSaid = System.nanoTime();
+        EngineTelemetry.error("MarketHubStream.replaced", REPLACED_MESSAGE);
     }
 
     private synchronized void drop(State to) {
@@ -233,6 +240,11 @@ public final class MarketHubStream implements AutoCloseable {
             Session s;
             synchronized (this) {
                 s = current;
+                // nothing brings the stream back by itself, so keep saying it
+                if (state == State.REPLACED && System.nanoTime() - replacedSaid >= timing.replacedReminder().toNanos()) {
+                    replacedSaid = System.nanoTime();
+                    EngineTelemetry.error("MarketHubStream.replaced", REPLACED_MESSAGE);
+                }
             }
             if (s != null) s.watch();
         } catch (RuntimeException e) {
@@ -256,6 +268,7 @@ public final class MarketHubStream implements AutoCloseable {
         private int answered;
         private int accepted;
         private boolean badTradeLogged;
+        private final Map<String, TickCheck> tickChecks = new HashMap<>();
         private CompletableFuture<?> sends = CompletableFuture.completedFuture(null);
 
         Session(String token, Map<String, String> symbolByContract) {
@@ -434,6 +447,10 @@ public final class MarketHubStream implements AutoCloseable {
                 synchronized (MarketHubStream.this) {
                     if (current == this) prints.forEach(tracker::add);
                 }
+                TickCheck check = tickChecks.computeIfAbsent(symbol, x -> new TickCheck());
+                for (TradePrint p : prints) {
+                    if (check.add(p)) aggressorChecked(symbol, check.agreed);
+                }
             } catch (RuntimeException e) {
                 if (!badTradeLogged) {
                     EngineTelemetry.error("MarketHubStream.trade", symbol + ": unreadable GatewayTrade (" + e.getClass().getSimpleName() + ")");
@@ -443,9 +460,47 @@ public final class MarketHubStream implements AutoCloseable {
             }
         }
 
+        /** Once per connection and symbol: does {@code type} behave like the aggressor side? See docs/v7/ORDER_FLOW.md. */
+        private void aggressorChecked(String symbol, int agreed) {
+            int pct = agreed * 100 / AGGRESSOR_SAMPLE;
+            if (pct < 50) {
+                EngineTelemetry.error("MarketHubStream.aggressor", symbol + ": 'type' matched the tick rule on only " + pct
+                        + "% of " + AGGRESSOR_SAMPLE + " price-changing trades; it looks INVERTED. Keep advisor.orderflow.mode=SHADOW");
+            } else {
+                log.info("[orderflow] aggressor check {}: 'type' matched the tick rule on {}% of {} price-changing trades "
+                        + "(60 or more = type is the aggressor, as assumed)", symbol, pct, AGGRESSOR_SAMPLE);
+            }
+        }
+
         private String scrub(String serverText) {
             String s = serverText.replace(token, "***").replaceAll("[\\r\\n]", " ");
             return s.length() > 200 ? s.substring(0, 200) : s;
+        }
+    }
+
+    /**
+     * The tick rule: a trade above the previous price was most likely started by a buyer. Compared with
+     * {@code type} only where the trade is strictly later than the reference, so the order inside a batch does not matter.
+     */
+    static final class TickCheck {
+        private Instant refTime;
+        private double refPrice;
+        private int counted;
+        int agreed;
+
+        /** True once: when the sample is complete. */
+        boolean add(TradePrint p) {
+            boolean complete = false;
+            if (counted < AGGRESSOR_SAMPLE && refTime != null && p.time().isAfter(refTime)
+                    && p.price() != refPrice && p.aggressor() != Aggressor.UNKNOWN) {
+                if ((p.price() > refPrice) == (p.aggressor() == Aggressor.BUY)) agreed++;
+                complete = ++counted == AGGRESSOR_SAMPLE;
+            }
+            if (refTime == null || !p.time().isBefore(refTime)) {
+                refTime = p.time();
+                refPrice = p.price();
+            }
+            return complete;
         }
     }
 
