@@ -11,7 +11,7 @@ public final class Advisors {
     /** A chain with every advisor that exists; which ones act is decided by {@code advisor.<name>.mode}. */
     public static AdvisorChain defaultChain() {
         List<SignalAdvisor> list = new ArrayList<>();
-        // news
+        list.add(NewsAdvisor.configured());   // news
         list.add(new TrendAdvisor());   // trend
         // orderflow
         list.add(new GexAdvisor());   // gex

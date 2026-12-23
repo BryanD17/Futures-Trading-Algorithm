@@ -78,7 +78,9 @@ public class SurpriseCalculator {
         }
 
         // Calculate raw surprise
-        double surprise = actual - forecast;
+        // Rounded: 0.3 - 0.2 is 0.09999999999999998 in binary, which would fall below
+        // the in-line threshold while the same 0.1 miss at 0.4 - 0.3 would not.
+        double surprise = Math.round((actual - forecast) * 1e9) / 1e9;
         release.setSurprise(surprise);
 
         // Calculate z-score
