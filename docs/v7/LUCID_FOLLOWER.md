@@ -47,8 +47,8 @@ follower.profile=LUCID_FLEX_50K_FUNDED
 - **Partial profit:** the follower leaves **completely** at the leader's first target. A partial close would leave a stop
   that is too large and could open the opposite trade. It therefore misses the leader's runner.
 - **Stop moves** are copied when they bring the stop closer. If a move fails, the previous stop stays.
-- **No copy** when: the position is unknown, the account is opposite in any symbol, it holds a position the follower
-  did not open, the last exit is not confirmed, it is 16:30 to 18:00 ET, or the fill is late. Copied positions are closed
+- **No copy** when: the position is unknown, the account is opposite in any symbol, another follower account still
+  holds the opposite side, it holds a position the follower did not open, the last exit is not confirmed, it is 16:30 to 18:00 ET, or the fill is late. Copied positions are closed
   at 16:40 ET. On days when CME closes early, set `follower.enabled=false`; the follower does not know the holidays.
 - **Restart:** it remembers its own positions in `~/topstep-trading/follower-*.json` (no account names inside). It keeps one
   only if the leader still holds that side, otherwise it closes it.
@@ -70,7 +70,9 @@ The order call has no protection against duplicates (CrossTrade documents this),
 answer is unclear, the follower closes the account's position and watches for 45 seconds in case the order still arrives. That
 can close a good copy; the alternative is a position whose stop it cannot see.
 
-If the log repeats `NOT CONFIRMED FLAT`, close the position in Tradovate by hand. While the relay is unreachable the follower
+If the log repeats `NOT CONFIRMED FLAT`, close the position in Tradovate by hand. Until you do, that account can be
+on the opposite side of the leader's next trade: the follower cannot stop the leader. If the log says working orders
+`the follower does not know` remain, cancel them in Tradovate: a leftover stop opens a new position when price reaches it. While the relay is unreachable the follower
 cannot close anything; the stop and target at the broker are what protects you. The same holds when your computer is off.
 CrossTrade's "Block Signals", "Closing Only" and trading window act on webhooks, not on these API calls. To stop the
 follower, use the engine's kill switch or `follower.enabled=false`.

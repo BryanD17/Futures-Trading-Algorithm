@@ -30,12 +30,17 @@ final class FakeRelay implements AutoCloseable {
     volatile boolean leaveOrdersAfterClose;
     volatile boolean oddPositions;
     volatile long entryDelayMs;
+    volatile String downAccount;             // calls for this account answer 502
 
     final List<String> calls = new CopyOnWriteArrayList<>();
     final List<JsonNode> entries = new CopyOnWriteArrayList<>();
     final List<String> auth = new CopyOnWriteArrayList<>();
-    private final Map<String, Integer> net = new TreeMap<>();
-    private final Map<Integer, ObjectNode> working = new TreeMap<>();
+    /** One book per account; {@code net} and {@code working} are the first account's, for the tests with one. */
+    private record Book(Map<String, Integer> net, Map<Integer, ObjectNode> working) {}
+
+    private final Map<String, Book> books = new TreeMap<>();
+    private final Map<String, Integer> net = book("FAKE-ACCOUNT-1").net();
+    private final Map<Integer, ObjectNode> working = book("FAKE-ACCOUNT-1").working();
     private int ids = 100;
     private final HttpServer server;
 
@@ -52,7 +57,11 @@ final class FakeRelay implements AutoCloseable {
 
     String url() { return "http://127.0.0.1:" + server.getAddress().getPort(); }
 
+    private synchronized Book book(String account) { return books.computeIfAbsent(account, a -> new Book(new TreeMap<>(), new TreeMap<>())); }
+
     synchronized int net(String contract) { return net.getOrDefault(contract, 0); }
+
+    synchronized int net(String account, String contract) { return book(account).net().getOrDefault(contract, 0); }
 
     synchronized void setNet(String contract, int n) { net.put(contract, n); }
 
@@ -78,7 +87,9 @@ final class FakeRelay implements AutoCloseable {
         String body = new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         calls.add(call);
         auth.add(String.valueOf(x.getRequestHeaders().getFirst("Authorization")));
-        if (down) {
+        String account = path.replaceAll(".*/accounts/([^/]+).*", "$1");
+        Book b = book(account);
+        if (down || account.equals(downAccount)) {
             answer(x, 502, "{\"success\":false,\"error\":\"tradovate_unavailable\"}");
             return;
         }
@@ -90,12 +101,12 @@ final class FakeRelay implements AutoCloseable {
             }
             ArrayNode data = out.putArray("data");
             synchronized (this) {
-                net.forEach((i, n) -> data.addObject().put("instrument", i).put("netPos", n));
+                b.net().forEach((i, n) -> data.addObject().put("instrument", i).put("netPos", n));
             }
         } else if (path.endsWith("/orders")) {
             ArrayNode data = out.putArray("data");
             synchronized (this) {
-                working.keySet().forEach(id -> data.addObject().put("id", id));
+                b.working().keySet().forEach(id -> data.addObject().put("id", id));
             }
         } else if (path.endsWith("/orders/place")) {
             JsonNode in = Transport.JSON.readTree(body);
@@ -107,37 +118,37 @@ final class FakeRelay implements AutoCloseable {
             pause(entryDelayMs);
             if (acceptEntryThenHang) {
                 pause(lateFillMs);
-                fill(in);
+                fill(b, in);
                 pause(1500);
             }
             ObjectNode r = rejectAfterAccept ? Transport.JSON.createObjectNode().put("orderId", 1).put("oso1Id", 2).put("oso2Id", 3)
-                    : acceptEntryThenHang ? Transport.JSON.createObjectNode() : fill(in);
+                    : acceptEntryThenHang ? Transport.JSON.createObjectNode() : fill(b, in);
             out.set("response", r);
         } else if (path.endsWith("/positions/close")) {
             synchronized (this) {
-                net.clear();
-                if (!leaveOrdersAfterClose) working.clear();
+                b.net().clear();
+                if (!leaveOrdersAfterClose) b.working().clear();
             }
         } else if (path.endsWith("/change")) {
             JsonNode in = Transport.JSON.readTree(body);
             synchronized (this) {
-                in.fields().forEachRemaining(e -> working.get(orderId(path)).set(e.getKey(), e.getValue()));
+                in.fields().forEachRemaining(e -> b.working().get(orderId(path)).set(e.getKey(), e.getValue()));
             }
         } else if (path.endsWith("/cancel")) {
             synchronized (this) {
-                working.remove(orderId(path));
+                b.working().remove(orderId(path));
             }
         }
         answer(x, 200, out.toString());
     }
 
-    private synchronized ObjectNode fill(JsonNode in) {
+    private synchronized ObjectNode fill(Book b, JsonNode in) {
         int qty = in.path("qty").asInt() * ("buy".equals(in.path("action").asText()) ? 1 : -1);
-        net.merge(in.path("instrument").asText().replace("1!", "Z6"), qty, Integer::sum);
+        b.net().merge(in.path("instrument").asText().replace("1!", "Z6"), qty, Integer::sum);
         ObjectNode r = Transport.JSON.createObjectNode().put("orderId", ids++).put("oso1Id", ids).put("oso2Id", ids + 1);
-        working.put(ids++, Transport.JSON.createObjectNode().put("limitPrice", in.path("takeProfit").asDouble()));
+        b.working().put(ids++, Transport.JSON.createObjectNode().put("limitPrice", in.path("takeProfit").asDouble()));
         if (!withoutStop) {
-            working.put(ids, Transport.JSON.createObjectNode().put("stopPrice", in.path("stopLoss").asDouble()));
+            b.working().put(ids, Transport.JSON.createObjectNode().put("stopPrice", in.path("stopLoss").asDouble()));
         }
         ids++;
         return r;

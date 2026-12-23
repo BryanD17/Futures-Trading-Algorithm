@@ -32,6 +32,10 @@ record FollowerConfig(boolean dryRun, String url, String key, List<String> accou
         } else {
             requireSafeUrl(url);
             if (key.isEmpty()) throw new IllegalArgumentException("follower.key is empty");
+            // The JDK would refuse such a header with a message that quotes the key.
+            if (!key.matches("[\\x21-\\x7E]+")) {
+                throw new IllegalArgumentException("follower.key contains a space or a character that cannot be sent");
+            }
             if (accounts.isEmpty()) throw new IllegalArgumentException("follower.accounts is empty");
         }
         // The profit of a funded account is unknown here, so its cap is the first scaling band.

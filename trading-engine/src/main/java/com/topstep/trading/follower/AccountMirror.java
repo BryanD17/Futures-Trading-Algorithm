@@ -76,7 +76,7 @@ final class AccountMirror {
         // worker only
         long exitsDone;
         String forced;              // the follower's own reason to leave
-        int side;                   // +1 / -1 = we own (or may own) a position; 0 = we own nothing
+        volatile int side;          // +1 / -1 = we own (or may own) a position; 0 = we own nothing (read by the other accounts)
         final List<Lot> lots = new ArrayList<>();
         String instrument;
         Integer seen;               // last position read; null = unknown
@@ -111,6 +111,7 @@ final class AccountMirror {
     private volatile long stopBy;
     private volatile String killed;
     private volatile Map<String, Integer> leaderAtStart;
+    private volatile List<AccountMirror> peers = List.of();
     // worker only
     private boolean synced;
     private boolean memoryLost;
@@ -127,6 +128,11 @@ final class AccountMirror {
     }
 
     void start() { worker.start(); }
+
+    /** All follower accounts: none may be long while another is short (H4; Lucid calls that hedging). */
+    void peers(List<AccountMirror> all) { peers = List.copyOf(all); }
+
+    private boolean holds(int side) { return syms.values().stream().anyMatch(s -> s.side == side); }
 
     /** No new copies from now on; an exit that is already under way may still finish until the deadline. */
     void stop(long deadlineNanos) {
@@ -232,7 +238,13 @@ final class AccountMirror {
             } catch (InterruptedException e) {
                 break;   // only awaitStop() interrupts
             } catch (RuntimeException e) {
-                EngineTelemetry.error("Follower.worker", e);
+                // Class and place only: a message can contain the address, the account or the key.
+                alert("worker", e.getClass().getSimpleName() + (e.getStackTrace().length > 0 ? " at " + e.getStackTrace()[0] : ""));
+                try {
+                    Thread.sleep(timing.poll.toMillis());   // never spin beside the leader
+                } catch (InterruptedException i) {
+                    break;
+                }
             }
         }
         for (Sym s : syms.values()) {
@@ -342,6 +354,9 @@ final class AccountMirror {
         int dir = f.isLong ? 1 : -1;
         if (f.qty <= 0 || f.at == null || !((f.price - f.stop) * dir > 0) || !((f.target - f.price) * dir > 0)) {
             return "the fill has no valid stop and target";
+        }
+        for (AccountMirror m : peers) {
+            if (m != this && m.holds(-dir)) return "another follower account still holds the opposite side";
         }
         // Both directions: a time in the future means the clocks disagree.
         long age = Math.abs(Duration.between(f.at, clock.instant()).toMillis());
@@ -543,6 +558,13 @@ final class AccountMirror {
         s.lots.clear();
         s.instrument = s.symbol + "1!";
         save();
+        // An entry whose answer never came has a stop and target the follower cannot name.
+        long strangers = working.stream().filter(id -> syms.values().stream().flatMap(o -> o.lots.stream())
+                .noneMatch(l -> id.equals(l.stopId) || id.equals(l.targetId))).count();
+        if (strangers > 0) {
+            alert("orders", s.symbol + " is flat, but " + strangers + " working order(s) the follower does not know "
+                    + "remain in this account. If they are not yours, CANCEL THEM IN TRADOVATE: a leftover stop opens a position.");
+        }
         log.info("[FOLLOWER {}] {} flat ({})", label, s.symbol, s.forced);
         finished(s, exits);
     }

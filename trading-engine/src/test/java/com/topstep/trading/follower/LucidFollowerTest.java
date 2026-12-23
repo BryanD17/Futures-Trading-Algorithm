@@ -276,6 +276,42 @@ class LucidFollowerTest {
     }
 
     @Test
+    void noAccountGoesShortWhileAnotherIsStillLong() {
+        settings.put("follower.accounts", ACCOUNT + ",FAKE-ACCOUNT-2");
+        start();
+        buy(3, 3);
+        eventually(() -> net() == 3 && relay.net("FAKE-ACCOUNT-2", "MNQZ6") == 3 && relay.count("/orders") >= 2);
+        pause(100);                    // both copies are confirmed
+        relay.downAccount = ACCOUNT;   // its exit cannot go through
+        follower.onClosed("MNQ", "stop");
+        eventually(() -> relay.net("FAKE-ACCOUNT-2", "MNQZ6") == 0 && errors("flatten") >= 2);
+        pause(300);                    // account 2 is confirmed flat and could trade again
+        sell(3, 3);
+        pause(300);
+        assertThat(relay.entries).as("account 2 must not go short while account 1 is long").hasSize(2);
+        relay.downAccount = null;
+        eventually(() -> net() == 0);
+    }
+
+    @Test
+    void aKeyThatCannotBeSentIsRefusedWithoutBeingShown() {
+        settings.put("follower.key", "fake key\u00e9");
+        assertThatThrownBy(this::config).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("follower.key").hasMessageNotContaining("fake");
+    }
+
+    @Test
+    void ordersTheFollowerCannotNameAreReportedAfterAnUnclearEntry() {
+        relay.acceptEntryThenHang = true;
+        relay.lateFillMs = 700;
+        relay.leaveOrdersAfterClose = true;   // the late bracket survives the close, and its ids never arrived
+        start();
+        buy(3, 3);
+        eventually(() -> errors("orders") == 1);
+        assertThat(net()).isZero();
+    }
+
+    @Test
     void anUnknownPositionAnswerMeansNoEntry() {
         relay.oddPositions = true;
         start();

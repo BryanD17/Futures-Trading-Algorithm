@@ -54,6 +54,7 @@ public final class LucidFollower implements LeaderEvents {
             mirrors.add(new AccountMirror(label, cfg, new CrossTradeRelay(t, account),
                     new MirrorStore(cfg.dryRun() ? null : dir, account), clock, timing));
         }
+        mirrors.forEach(m -> m.peers(mirrors));
         mirrors.forEach(AccountMirror::start);
         log.info("[FOLLOWER] started: {}", cfg);
         return new LucidFollower(mirrors);
