@@ -13,6 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
@@ -516,6 +517,106 @@ class LiveLadderTest {
                 throw new AssertionError("seed " + seed + " " + x.broker.ops, e);
             }
         }
+    }
+
+    /**
+     * Entries, targets and stops fill (partly) in one batch before anything is reported, as in a spike within
+     * one order poll. Once callbacks and the periodic passes ran, nothing may be reversed or oversold.
+     */
+    @Test void ordersFillingInOneUnreportedBatchSettleClean() {
+        for (int seed = 0; seed < Integer.getInteger("chaos.seeds", 300); seed++) {
+            Random r = new Random(seed);
+            LadderHarness x = new LadderHarness(dir.resolve("c" + seed));
+            try {
+                x.broker.price = 30012;
+                x.submit(longPlan());
+                for (int i = 0; i < 25; i++) {
+                    int k = r.nextInt(10);
+                    if (k < 4) {
+                        x.broker.trade(x.broker.price + (r.nextInt(41) - 21) / 2.0);
+                    } else if (k < 8) {
+                        // several orders fill (partly) before anything is reported; price ends somewhere
+                        int n = 1 + r.nextInt(4);
+                        boolean stopHit = false;
+                        for (int j = 0; j < n; j++) {
+                            var all = new ArrayList<>(x.broker.book.values());
+                            if (all.isEmpty()) break;
+                            var o = all.get(r.nextInt(all.size()));
+                            int q = 1 + r.nextInt(o.left);
+                            stopHit |= o.type == 4;
+                            x.broker.fill(o.id, q, o.price);
+                        }
+                        if (stopHit) {
+                            for (var o : new ArrayList<>(x.broker.book.values())) if (o.type == 4) x.broker.fill(o.id, o.left, 29980);
+                            x.broker.price = 29975;
+                        } else x.broker.price = 30012;
+                    } else if (k == 8) {
+                        x.brackets.reconcileWithBroker();
+                    } else {
+                        x.now += r.nextInt(8000); x.ladders.poll();
+                    }
+                    x.broker.deliver(r);
+                    for (int t = 0; t < 3; t++) { x.now += 6_000; x.ladders.poll(); x.broker.deliver(r); }
+                    x.brackets.reconcileWithBroker(); x.broker.deliver(r);
+                    x.now += 31_000; x.ladders.poll(); x.brackets.reconcileWithBroker(); x.broker.deliver(r);
+                    assertThat(x.broker.position).as("not short after settling, step " + i).isGreaterThanOrEqualTo(0);
+                    assertThat(x.broker.stops(OrderSide.SELL)).as("stops == position, step " + i).isEqualTo(x.broker.position);
+                    assertThat(x.broker.stops(OrderSide.BUY)).isZero();
+                    assertThat(x.broker.limits(OrderSide.SELL)).as("targets <= position, step " + i).isLessThanOrEqualTo(x.broker.position);
+                }
+                x.broker.trade(29900);
+                x.broker.deliver(r);
+                x.now += 2 * 3_600_000;
+                for (int t = 0; t < 4; t++) { x.now += 31_000; x.ladders.poll(); x.brackets.reconcileWithBroker(); x.broker.deliver(r); }
+                x.flatAndBooked();
+                assertThat(x.critical).isEmpty();
+            } catch (AssertionError | RuntimeException e) {
+                throw new AssertionError("seed " + seed + " " + x.broker.ops, e);
+            }
+        }
+    }
+
+    /** A rung, the stop and the target of an earlier rung in one batch: flat at the broker, one contract sold twice. */
+    @Test void rungStopAndTargetInOneBatchEndFlatEvenWithALaggingView() {
+        for (boolean lag : new boolean[] {false, true}) {
+            LadderHarness x = new LadderHarness(dir.resolve("batch" + lag));
+            x.submit(longPlan());
+            x.broker.fill("102", 1, 29996);
+            x.settle();
+            x.broker.fill("100", 1, 30004);
+            x.broker.fill("103", 1, 29982);
+            x.broker.fill("104", 1, 30060);
+            if (lag) x.broker.showFlat = true;
+            x.broker.price = 29980;
+            x.broker.deliver(null);
+            if (lag) {
+                assertThat(x.broker.position).isEqualTo(-1);
+                x.broker.showFlat = false;
+                x.now += 5_000;
+                x.ladders.poll();
+                x.broker.deliver(null);
+            }
+            assertThat(x.broker.position).isZero();
+            x.passSeconds(6);
+            x.passSeconds(6);
+            x.flatAndBooked();
+        }
+    }
+
+    @Test void refusedBreakevenWithoutAMatchingSetOfStopsStaysExact() {
+        LadderPlan twoTwo = new LadderPlan(OrderSide.BUY, 29982, 30030, 30060, List.of(new EntryLadder.Rung(30004, 2),
+                new EntryLadder.Rung(30000, 2)));
+        h.submit(twoTwo);
+        h.trade(30004);
+        h.trade(30000);
+        String part = h.broker.book.values().stream().filter(o -> o.type == 1 && o.price == 30030).findFirst().orElseThrow().id;
+        h.broker.price = 30029;
+        h.broker.rejectStops = 3;                                   // T1's first contract: no breakeven stop
+        h.broker.fill(part, 1, 30030);
+        h.settle();
+        assertThat(h.broker.position).isEqualTo(3);
+        h.trade(29982);
+        h.flatAndBooked();
     }
 
     private void run(LadderHarness x, Random r) {

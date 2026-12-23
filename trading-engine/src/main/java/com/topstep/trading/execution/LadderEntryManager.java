@@ -91,6 +91,7 @@ public final class LadderEntryManager {
         // guarded by lock
         int accounted;
         boolean joined;                  // at least one fill became a bracket
+        BracketOrderManager.BracketOrder bracket;   // that bracket, also after it closed
         boolean lateFills;               // broker position and engine position differ on purpose
         boolean finished;
         int version;
@@ -281,11 +282,12 @@ public final class LadderEntryManager {
         boolean wanted = !l.exiting && (l.closed == null || l.joined);
         boolean first = !l.joined;
         TradeTier tier = l.signal.getTier();
-        if (wanted && brackets.scaleIn(l.symbol(), "LADDER-" + l.signal.getEventId(), delta, price, tier, l.plan, first)) {
+        BracketOrderManager.BracketOrder b = !wanted ? null : brackets.scaleIn(l.symbol(), "LADDER-" + l.signal.getEventId(), delta, price, tier, l.plan, first);
+        if (b != null) {
             l.joined = true;
+            l.bracket = b;
             if (first) host.onOpened(l.signal, price);
-            BracketOrderManager.BracketOrder b = brackets.getBracket(l.symbol());
-            if (b != null) host.onScaledIn(l.signal, b);
+            if (brackets.getBracket(l.symbol()) == b) host.onScaledIn(l.signal, b);
             return;
         }
         boolean partOfTrade = l.joined || l.lateFills;   // one ladder is one trade, however many pieces close late
@@ -303,6 +305,8 @@ public final class LadderEntryManager {
         System.err.println("[LADDER] " + symbol + " " + quantity + " @ " + entry + " filled but cannot join the position ("
                 + (l.closed != null ? l.closed : l.exiting ? "position is closing" : "no stop") + ") — closing by MARKET");
         boolean[] booked = new boolean[1];
+        if (l.bracket == null) l.bracket = BracketOrderManager.closedBracket(symbol, l.plan, entry, l.signal.getTier());
+        BracketOrderManager.BracketOrder own = l.bracket;
         for (int attempt = 1; ; attempt++) {
             try {
                 broker.submitOrder(new Order(symbol, exit, OrderType.MARKET, quantity, 0.0), (id, status, px, q) -> {
@@ -312,7 +316,7 @@ public final class LadderEntryManager {
                         booked[0] = true;
                     }
                     host.onLateFillClosed(l.signal, quantity, entry, px != null && px > 0 ? px : entry, partOfTrade);
-                    brackets.afterLateFillClosed(symbol);
+                    brackets.afterLateFillClosed(own);
                 });
                 return;
             } catch (Exception e) {

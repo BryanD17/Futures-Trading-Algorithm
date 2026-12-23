@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -49,7 +48,8 @@ class LadderHarness {
     /** Fills by price; callbacks are queued and delivered by {@link #deliver} in any order. */
     static final class FakeBroker implements BracketBroker {
         final Map<String, Resting> book = new LinkedHashMap<>();
-        final List<Runnable> callbacks = new ArrayList<>();
+        /** Reports of one order arrive in sequence; those of different orders in any order. */
+        final List<Map.Entry<String, Runnable>> callbacks = new ArrayList<>();
         final List<String> ops = new ArrayList<>();
         double price = 30020;
         int position;            // signed
@@ -63,6 +63,8 @@ class LadderHarness {
         double cash;
         /** Non-null: the position the broker still SHOWS (its view lags behind the fills). */
         BrokerPosition stale;
+        /** The broker's view lags and shows no position. */
+        boolean showFlat;
 
         private String rest(int type, OrderSide side, int qty, double px, OrderListener l) {
             String oid = String.valueOf(id++);
@@ -102,7 +104,7 @@ class LadderHarness {
             String oid = "M" + id++;
             move(o.getSide(), o.getQuantity(), price);
             double px = price;
-            callbacks.add(() -> l.onOrderUpdate(oid, OrderStatus.FILLED, px, o.getQuantity()));
+            callbacks.add(Map.entry(oid, () -> l.onOrderUpdate(oid, OrderStatus.FILLED, px, o.getQuantity())));
             return oid;
         }
         @Override public void cancelOrder(String oid) throws IOException {
@@ -110,7 +112,7 @@ class LadderHarness {
             Resting r = book.remove(oid);
             if (r == null) throw new OrderNotWorkingException(oid, 5, null);
             ops.add("CANCEL " + oid);
-            callbacks.add(() -> r.listener.onOrderUpdate(oid, OrderStatus.CANCELED, null, null));
+            callbacks.add(Map.entry(oid, () -> r.listener.onOrderUpdate(oid, OrderStatus.CANCELED, null, null)));
         }
         @Override public void trackExistingOrder(String oid, String s, int q, OrderSide side, double p, OrderListener l) {
             Resting r = book.get(oid);
@@ -124,6 +126,7 @@ class LadderHarness {
                 orders.add(new BrokerOrder(r.id, SYM, "C", r.type, r.side, r.left, stop ? r.price : Double.NaN,
                         stop ? Double.NaN : r.price));
             }
+            if (showFlat) return new BrokerSnapshot(List.of(), orders);
             if (stale != null) return new BrokerSnapshot(List.of(stale), orders);
             return new BrokerSnapshot(position == 0 ? List.of()
                     : List.of(new BrokerPosition(SYM, "C", position > 0, Math.abs(position), average)), orders);
@@ -150,7 +153,7 @@ class LadderHarness {
             if (full) book.remove(oid);
             ops.add("FILL " + oid + " " + r.side + " " + qty + " @ " + px);
             if (report) {
-                callbacks.add(() -> r.listener.onOrderUpdate(oid, full ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED, px, qty));
+                callbacks.add(Map.entry(oid, () -> r.listener.onOrderUpdate(oid, full ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED, px, qty)));
             }
         }
 
@@ -176,8 +179,14 @@ class LadderHarness {
         void deliver(Random shuffle) {
             for (int guard = 0; !callbacks.isEmpty(); guard++) {
                 assertThat(guard).as("callbacks settle").isLessThan(500);
-                if (shuffle != null) Collections.shuffle(callbacks, shuffle);
-                callbacks.remove(0).run();
+                String next = callbacks.get(shuffle == null ? 0 : shuffle.nextInt(callbacks.size())).getKey();
+                for (var c : callbacks) {
+                    if (c.getKey().equals(next)) {
+                        callbacks.remove(c);
+                        c.getValue().run();
+                        break;
+                    }
+                }
             }
         }
 
