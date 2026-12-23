@@ -1,0 +1,155 @@
+// =============================================================================
+// 78_ladder — the entry ladder arithmetic (LADDER_LIMIT). Line-for-line port of
+// trading-engine/.../entry/EntryLadder.java; tools/tests/test_entry_ladder.py runs THIS text against
+// vectors exported from the Java class. Pure functions: no orders here (80_strategy places them).
+// Rung 0 is the price the market reaches FIRST (highest for a long, lowest for a short).
+// =============================================================================
+// Java Math.round: half up (Pine's math.round treats ties by its own rule)
+ladderRound(float p, float tick) =>
+    math.floor(p / tick + 0.5) * tick
+
+// tightest lower bound, ignoring na, never above the line
+ladderLow(float a, float b, float core) =>
+    float m = core
+    if not na(a) and not na(b)
+        m := math.min(math.max(a, b), core)
+    else if not na(a)
+        m := math.min(a, core)
+    else if not na(b)
+        m := math.min(b, core)
+    m
+
+// tightest upper bound, ignoring na, never below the line
+ladderHigh(float a, float b, float core) =>
+    float m = core
+    if not na(a) and not na(b)
+        m := math.max(math.min(a, b), core)
+    else if not na(a)
+        m := math.max(a, core)
+    else if not na(b)
+        m := math.max(b, core)
+    m
+
+// every weighted rung gets one contract when there are enough; each further one goes to the rung furthest
+// below its share, ties to the rung that fills first. {3,2,1}: 6 -> 3/2/1, 3 -> 1/1/1, 2 -> 1/1/0
+ladderSplit(int quantity, array<int> weights) =>
+    array<int> q = array.new<int>(3, 0)
+    int sum = 0
+    int rungs = 0
+    for i = 0 to 2
+        sum += weights.get(i)
+        if weights.get(i) > 0
+            rungs += 1
+    int used = 0
+    if sum > 0
+        if quantity >= rungs
+            for i = 0 to 2
+                if weights.get(i) > 0
+                    q.set(i, 1)
+                    used += 1
+        while used < quantity
+            int best = -1
+            float bestGap = 0.0
+            for i = 0 to 2
+                if weights.get(i) > 0
+                    float gap = quantity * float(weights.get(i)) / sum - q.get(i)
+                    if best < 0 or gap > bestGap + 1e-9
+                        best := i
+                        bestGap := gap
+            q.set(best, q.get(best) + 1)
+            used += 1
+    q
+
+// Pine: the sum of an EMPTY array is na, and `na < 1` is false, so a raw sum() slips through a size check
+sumQty(array<int> a) =>
+    int s = 0
+    if a.size() > 0
+        s := a.sum()
+    s
+
+// one contract left and rung 0 is too expensive: the first rung that fits, else none
+ladderCheaper(array<int> qty, array<float> px, float stop, float tick, float tickValue, float budget) =>
+    array<int> q = array.new<int>(3, 0)
+    for i = 0 to 2
+        if qty.get(i) == 0 and math.abs(px.get(i) - stop) / tick * tickValue <= budget + 1e-6
+            q.set(i, 1)
+            break
+    q
+
+// -> [prices, quantities] in fill order; empty arrays = nothing fits. Summed risk to the ONE stop <= budget.
+ladderPlan(int dir, float core, float zoneLow, float zoneHigh, float bandLow, float bandHigh, float stop, int quantity, array<int> weights, float tick, float tickValue, float budget) =>
+    array<float> outPx = array.new<float>(0)
+    array<int> outQty = array.new<int>(0)
+    if quantity >= 1 and tick > 0 and tickValue > 0 and budget > 0 and not na(core) and not na(stop)
+        float lo = ladderLow(zoneLow, bandLow, core)
+        float hi = ladderHigh(zoneHigh, bandHigh, core)
+        array<float> px = array.new<float>(3, 0.0)
+        px.set(0, ladderRound(dir > 0 ? hi : lo, tick))
+        px.set(1, ladderRound(core, tick))
+        px.set(2, ladderRound(dir > 0 ? lo : hi, tick))
+        bool sideOk = true
+        for i = 0 to 2
+            if (dir > 0 and px.get(i) <= stop) or (dir < 0 and px.get(i) >= stop)
+                sideOk := false
+        if sideOk
+            array<int> qty = ladderSplit(quantity, weights)
+            bool fitted = false
+            while not fitted
+                float risk = 0.0
+                int total = 0
+                for i = 0 to 2
+                    risk += qty.get(i) * math.abs(px.get(i) - stop) / tick * tickValue
+                    total += qty.get(i)
+                if total == 0 or risk <= budget + 1e-6
+                    fitted := true
+                else if total == 1
+                    qty := ladderCheaper(qty, px, stop, tick, tickValue, budget)
+                else
+                    qty := ladderSplit(total - 1, weights)
+            for i = 0 to 2
+                if qty.get(i) > 0
+                    int last = outPx.size() - 1
+                    bool same = false
+                    if last >= 0
+                        same := math.abs(outPx.get(last) - px.get(i)) < tick / 2
+                    if same
+                        outQty.set(last, outQty.get(last) + qty.get(i))
+                    else
+                        outPx.push(px.get(i))
+                        outQty.push(qty.get(i))
+    [outPx, outQty]
+
+// "3,2,1" -> three non-negative weights; anything else -> 0,0,0 (80 refuses to run with that)
+ladderWeights(string s) =>
+    array<int> w = array.new<int>(3, 0)
+    array<string> parts = str.split(s, ",")
+    bool good = parts.size() == 3
+    if good
+        for i = 0 to 2
+            float x = str.tonumber(str.trim(parts.get(i)))
+            if na(x)
+                good := false
+            else if x < 0
+                good := false
+            else
+                w.set(i, int(x))
+    if not good
+        w := array.new<int>(3, 0)
+    w
+
+// strategy ids of the rungs (one ladder at a time, so the ids can be reused)
+ladderId(int dir, int i) =>
+    (dir > 0 ? "LADDER_LONG_" : "LADDER_SHORT_") + str.tostring(i + 1)
+
+// true once rung `id` of the ladder placed when `closed0` trades were closed has filled
+ladderFilled(string id, int closed0) =>
+    bool hit = false
+    if strategy.opentrades > 0
+        for k = 0 to strategy.opentrades - 1
+            if strategy.opentrades.entry_id(k) == id
+                hit := true
+    if strategy.closedtrades > closed0
+        for k = closed0 to strategy.closedtrades - 1
+            if strategy.closedtrades.entry_id(k) == id
+                hit := true
+    hit

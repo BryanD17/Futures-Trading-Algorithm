@@ -17,6 +17,14 @@
 // tools/tests/test_pine_strategy.py fails the build if any order call misses it.
 // =============================================================================
 
+// V7 limit modes (BROKER_LIMIT = 1 rung, LADDER_LIMIT = up to 3, 78_ladder): the rungs rest from the confirmed
+// close onwards, share ONE stop and ONE target, and count as ONE of the daily entries. Facts of TradingView's
+// emulator that matter here:
+//  - process_orders_on_close: a rung already marketable at the close fills AT the close (limit price or better).
+//  - each rung's strategy.exit is placed in the same execution as its entry, so a rung can fill and stop out
+//    inside one bar; there is never a filled rung without a stop.
+//  - Pine only acts at a 5m close, so a cancel can be up to 5 minutes late. Time rules look one bar ahead
+//    (restBlocked); price events (T1 / stop) cannot. A rung filled late still has its own stop and target.
 // ---- AGENT 04 HOOK — orderAlert(kind, dir, qty, stopPx, tpPx, why) now lives in 75_payload.pine (sorted
 // before 80 so Pine resolves it). Same signature; builds the relay payload (CROSSTRADE | PICKMYTRADE |
 // TRADERSPOST) and never returns "". kind: ENTRY | BRACKET | FLATTEN | SOFT_STOP.
@@ -69,6 +77,20 @@ fridayLate(int t) =>
 entryTimeBlocked(int t) =>
     isNoEntryTime(t) or hardNoEntry(t) or fridayLate(t) or flattenNow(t)
 
+// A resting limit lives through the WHOLE next 5m bar: is any minute of [t, t + 5m) blocked? "" = no.
+restBlocked(int t) =>
+    string r = ""
+    for k = 0 to 4
+        int m = t + k * MS_MIN
+        if r == ""
+            if flattenNow(m)
+                r := "flatten time"
+            else if entryTimeBlocked(m) or not sessionAllowed(m)
+                r := "no-entry time"
+            else if inManualBlackout(m)
+                r := "manual blackout"
+    r
+
 // I5: min seconds between any two orders (na = no previous order)
 spacingOk(int lastMs, int nowMs, int sec) =>
     na(lastMs) or nowMs - lastMs >= sec * MS_SEC
@@ -94,10 +116,24 @@ float apDDBuf    = apDrawdownBuffer(i_profile)
 // They are BACKSTOPS: the Pine soft stop below fires first with a relay payload; a built-in halt closes
 // without one (no alert_message parameter used here) — the relay's strategy sync covers that (Agent 04).
 strategy.risk.max_intraday_loss(apSoftDailyLoss(i_profile), strategy.cash)
-strategy.risk.max_intraday_filled_orders(i_maxEntries * 2)
+// fills per entry: 1 in + 1 out; a ladder is up to 3 in + 3 out
+strategy.risk.max_intraday_filled_orders(i_maxEntries * (i_entryMode == "LADDER_LIMIT" ? 6 : 2))
 
-if barstate.isfirst and i_entryMode == "BROKER_LIMIT"
-    log.warning("ENTRY_MODE = BROKER_LIMIT is deferred to V7 (master prompt Section 9): no orders will be placed.")
+// ---- V7 resting limits (one set at a time; ldDir = 0 means none and nothing filled is still open)
+var array<int>   ldWeights = ladderWeights(i_ladderWeights)
+var int          ldDir     = 0
+var array<float> ldPx      = array.new<float>(0)
+var array<int>   ldQty     = array.new<int>(0)
+var array<bool>  ldRest    = array.new<bool>(0)      // rung still unfilled and working
+var array<line>  ldLines   = array.new<line>(0)
+var float        ldStop    = na
+var float        ldTp      = na
+var int          ldAt      = na                      // time_close of the placing bar
+var int          ldClosed0 = 0                       // strategy.closedtrades when placed
+var string       ldOrderId = ""                      // relay order_id base
+
+if barstate.isfirst and i_entryMode == "LADDER_LIMIT" and sumQty(ldWeights) < 1
+    runtime.error("ladder weights must be three whole numbers >= 0, not all 0, e.g. 3,2,1")
 
 var int   dayKey        = na
 var int   dayEntries    = 0
@@ -116,6 +152,7 @@ var map<string, int> fnRejects = map.new<string, int>()   // funnel: entryReject
 
 // per-bar outputs (debug / self-test)
 string entryReject  = ""
+string limitCancel  = ""      // why the resting rungs were cancelled on this bar
 int    entryQty     = 0
 bool   exitThisBar  = false
 int    capMicrosNow = 0
@@ -151,11 +188,61 @@ if barstate.isconfirmed
     capMicrosNow  := math.min(apMaxMicros(i_profile), apScalingCap(i_profile, eodProfit), i_maxMicrosTrade)
     if dayPnl <= -apSoftDL
         dayHalted := true
+    // -- 3b. resting limits: book fills, then cancel what is left when the idea is over
+    if ldDir != 0 and ldPx.size() > 0
+        int nRest = 0
+        for i = 0 to ldPx.size() - 1
+            if ldRest.get(i)
+                if ladderFilled(ladderId(ldDir, i), ldClosed0)
+                    ldRest.set(i, false)
+                else
+                    nRest += 1
+                    ldLines.get(i).set_x2(bar_index)
+        bool hitT1 = ldDir > 0 ? high >= ldTp : low <= ldTp
+        bool hitStop = ldDir > 0 ? low <= ldStop : high >= ldStop
+        string blocked = restBlocked(time_close)
+        if hitT1
+            limitCancel := "T1 hit"
+        else if hitStop
+            limitCancel := "stop hit"
+        else if strategy.closedtrades > ldClosed0
+            limitCancel := "position closed"
+        else if mach.lastBias == -ldDir or (ldDir > 0 and close < oteInvalidation) or (ldDir < 0 and close > oteInvalidation)
+            limitCancel := "setup invalidated"
+        else if time_close - ldAt >= i_limitTtlMin * MS_MIN
+            limitCancel := "expired"
+        else if dayRolled
+            limitCancel := "day roll"
+        else if dayHalted
+            limitCancel := "daily stop"
+        else if i_haltAtProfit > 0 and strategy.netprofit >= i_haltAtProfit
+            limitCancel := "haltAtProfit"
+        else if blocked != ""
+            limitCancel := blocked
+        if nRest > 0 and limitCancel != ""
+            for i = 0 to ldPx.size() - 1
+                if ldRest.get(i)
+                    strategy.cancel(ladderId(ldDir, i))
+            // one alert() call per rung: a call site fires at most once per bar in a strategy
+            if ldRest.get(0)
+                alert(limitAlert("CANCEL", ldDir, ldQty.get(0), ldPx.get(0), ldStop, ldTp, ldOrderId + "-1", limitCancel), alert.freq_once_per_bar_close)
+            if ldPx.size() > 1
+                if ldRest.get(1)
+                    alert(limitAlert("CANCEL", ldDir, ldQty.get(1), ldPx.get(1), ldStop, ldTp, ldOrderId + "-2", limitCancel), alert.freq_once_per_bar_close)
+            if ldPx.size() > 2
+                if ldRest.get(2)
+                    alert(limitAlert("CANCEL", ldDir, ldQty.get(2), ldPx.get(2), ldStop, ldTp, ldOrderId + "-3", limitCancel), alert.freq_once_per_bar_close)
+            ldRest.fill(false)
+            lastOrderMs := time_close
+            nRest := 0
+        limitsResting := nRest > 0
+        if nRest == 0 and strategy.position_size == 0
+            ldDir := 0
     // -- 4. strategy-initiated exits (I3 flatten, soft daily stop), never within i_minHoldSec of the fill (I6)
     if strategy.position_size != 0
         int posDir = strategy.position_size > 0 ? 1 : -1
         int posQty = int(math.abs(strategy.position_size))
-        bool oldEnough = holdOk(strategy.opentrades.entry_time(0), time_close, i_minHoldSec)
+        bool oldEnough = holdOk(strategy.opentrades.entry_time(strategy.opentrades - 1), time_close, i_minHoldSec)
         // dayRolled: a position survived past the 18:00 ET roll (e.g. no 16:35 bar printed) -> flatten now
         if (flattenNow(time_close) or dayRolled) and oldEnough
             strategy.close_all(comment = "FLATTEN", alert_message = orderAlert("FLATTEN", posDir, posQty, float(na), float(na), dayRolled ? "I3 stale position after day roll" : "I3 flatten time"))
@@ -165,16 +252,47 @@ if barstate.isconfirmed
             strategy.close_all(comment = "SOFT_STOP", alert_message = orderAlert("SOFT_STOP", posDir, posQty, float(na), float(na), "softDailyLoss reached"))
             lastOrderMs := time_close
             exitThisBar := true
-    // -- 5. entry (03.1 MARKET_ON_CONFIRM at this confirmed 5m close; process_orders_on_close = true)
+    // -- 5. entry at this confirmed 5m close: market, or resting limits (process_orders_on_close = true)
     if coreSignalLong or coreSignalShort
         int dir = coreSignalLong ? 1 : -1
-        float fillPx = close
+        bool useLimits = i_entryMode != "MARKET_ON_CONFIRM"
+        float fillPx = useLimits ? sigEntryRef : close
         float budget = math.min(i_riskPerTrade, dayRoom, na(mllRoom) ? i_riskPerTrade : mllRoom - apDDBuf)
-        entryQty := sizeContracts(budget, sigEntryRef, fillPx, sigStop, TICK, TICK_VALUE, capMicrosNow, MPC)
+        float advMult = (i_trendMode == "ACTIVE" and trendAgainst(dir) ? i_trendAgainst : 1.0) * gammaMult(time_close) * orderFlowMult(dir)
+        if i_trendMode != "OFF" or i_gexRegime != "NONE" or orderFlowText() != "orderflow n/a"
+            log.info("advisors: size x{0} | trend {1} against={2} | gamma {3} fresh={4} | {5}", advMult, i_trendMode, trendAgainst(dir), i_gexRegime, gammaFresh(time_close), orderFlowText())
+        array<float> rungPx = array.new<float>(0)
+        array<int> rungQty = array.new<int>(0)
+        if i_entryMode == "LADDER_LIMIT"
+            capMicrosNow := math.min(apMaxMicros(i_profile), apScalingCap(i_profile, eodProfit), i_ladderMax)
+            int ladderCap = int(math.floor(float(capMicrosNow) / float(MPC) + 1e-9))
+            [fullPx, fullQty] = ladderPlan(dir, sigEntryRef, sigPdLow, sigPdHigh, sigOteLow, sigOteHigh, sigStop, ladderCap, ldWeights, TICK, TICK_VALUE, budget)
+            int wanted = advisedQty(sumQty(fullQty), advMult)     // halve what the budget allows, not the cap
+            [planPx, planQty] = ladderPlan(dir, sigEntryRef, sigPdLow, sigPdHigh, sigOteLow, sigOteHigh, sigStop, wanted, ldWeights, TICK, TICK_VALUE, budget)
+            if planPx.size() > 0
+                for i = 0 to planPx.size() - 1
+                    // I6 per rung at the price it can really fill at; a rung too close to the stop is dropped (less size, never more)
+                    float realPx = dir > 0 ? math.min(planPx.get(i), close) : math.max(planPx.get(i), close)
+                    if bracketReason(dir, realPx, sigStop, sigT1, TICK, i_minStopTicks, i_minT1Ticks) == ""
+                        rungPx.push(planPx.get(i))
+                        rungQty.push(planQty.get(i))
+            entryQty := sumQty(rungQty)
+        else
+            entryQty := advisedQty(sizeContracts(budget, sigEntryRef, fillPx, sigStop, TICK, TICK_VALUE, capMicrosNow, MPC), advMult)
+            if i_entryMode == "BROKER_LIMIT" and entryQty > 0
+                rungPx.push(sigEntryRef)
+                rungQty.push(entryQty)
         int barsSinceExit = na(lastExitBar) ? na : bar_index - lastExitBar
+        if useLimits
+            fillPx := dir > 0 ? math.min(sigEntryRef, close) : math.max(sigEntryRef, close)
         string br = bracketReason(dir, fillPx, sigStop, sigT1, TICK, i_minStopTicks, i_minT1Ticks)
-        if i_entryMode != "MARKET_ON_CONFIRM"
-            entryReject := "ENTRY_MODE " + i_entryMode + " deferred to V7"
+        string restBlock = useLimits ? restBlocked(time_close) : ""
+        if ldDir != 0
+            entryReject := "limit orders already working"
+        else if useLimits and (dir > 0 ? close >= sigT1 : close <= sigT1)
+            entryReject := "T1 already reached"
+        else if restBlock != ""
+            entryReject := restBlock
         else if not sessionAllowed(sigTs1m)
             entryReject := "KILLZONE " + sessionName(sigSession) + " disabled"
         else if inManualBlackout(sigTs1m) or inManualBlackout(time_close)
@@ -195,7 +313,7 @@ if barstate.isconfirmed
             entryReject := "RR band"
         else if br != ""
             entryReject := br
-        else if entryQty < 1
+        else if na(entryQty) or entryQty < 1 or (useLimits and rungPx.size() < 1)
             entryReject := "SIZE 0 (budget $" + str.tostring(budget, "#.##") + ")"
         if entryReject != ""
             string rk = str.startswith(entryReject, "SIZE 0") ? "SIZE 0" : entryReject
@@ -203,12 +321,41 @@ if barstate.isconfirmed
         if entryReject == ""
             // Signal column of the TV List of Trades = this comment; tools/pine_parity.py reads sl= / tp=.
             string cmt = "sl=" + str.tostring(sigStop, format.mintick) + "|tp=" + str.tostring(sigT1, format.mintick) + "|ref=" + str.tostring(sigEntryRef, format.mintick)
-            if dir > 0
-                strategy.entry("LONG", strategy.long, qty = entryQty, comment = cmt, alert_message = orderAlert("ENTRY", 1, entryQty, sigStop, sigT1, sigModel))
-                strategy.exit("LONG_BRK", from_entry = "LONG", stop = sigStop, limit = sigT1, comment_loss = "SL", comment_profit = "T1", alert_message = orderAlert("BRACKET", 1, entryQty, sigStop, sigT1, "bracket leg fill"))
-            else
-                strategy.entry("SHORT", strategy.short, qty = entryQty, comment = cmt, alert_message = orderAlert("ENTRY", -1, entryQty, sigStop, sigT1, sigModel))
-                strategy.exit("SHORT_BRK", from_entry = "SHORT", stop = sigStop, limit = sigT1, comment_loss = "SL", comment_profit = "T1", alert_message = orderAlert("BRACKET", -1, entryQty, sigStop, sigT1, "bracket leg fill"))
+            if i_entryMode == "MARKET_ON_CONFIRM"
+                if dir > 0
+                    strategy.entry("LONG", strategy.long, qty = entryQty, comment = cmt, alert_message = orderAlert("ENTRY", 1, entryQty, sigStop, sigT1, sigModel))
+                    strategy.exit("LONG_BRK", from_entry = "LONG", stop = sigStop, limit = sigT1, comment_loss = "SL", comment_profit = "T1", alert_message = orderAlert("BRACKET", 1, entryQty, sigStop, sigT1, "bracket leg fill"))
+                else
+                    strategy.entry("SHORT", strategy.short, qty = entryQty, comment = cmt, alert_message = orderAlert("ENTRY", -1, entryQty, sigStop, sigT1, sigModel))
+                    strategy.exit("SHORT_BRK", from_entry = "SHORT", stop = sigStop, limit = sigT1, comment_loss = "SL", comment_profit = "T1", alert_message = orderAlert("BRACKET", -1, entryQty, sigStop, sigT1, "bracket leg fill"))
+            if i_entryMode != "MARKET_ON_CONFIRM"
+                ldDir := dir
+                ldStop := sigStop
+                ldTp := sigT1
+                ldAt := time_close
+                ldClosed0 := strategy.closedtrades
+                ldOrderId := "LV7-" + str.tostring(math.floor(time_close / MS_SEC), "#")
+                ldPx.clear()
+                ldQty.clear()
+                ldRest.clear()
+                ldLines.clear()
+                if rungPx.size() > 0
+                    for i = 0 to rungPx.size() - 1
+                        string rungId = ladderId(dir, i)
+                        float rungLimit = rungPx.get(i)
+                        int rungSize = rungQty.get(i)
+                        strategy.entry(rungId, dir > 0 ? strategy.long : strategy.short, qty = rungSize, limit = rungLimit, comment = cmt, alert_message = orderAlert("LIMIT_FILL", dir, rungSize, sigStop, sigT1, sigModel))
+                        strategy.exit(rungId + "_BRK", from_entry = rungId, stop = sigStop, limit = sigT1, comment_loss = "SL", comment_profit = "T1", alert_message = orderAlert("BRACKET", dir, rungSize, sigStop, sigT1, "bracket leg fill"))
+                        ldPx.push(rungLimit)
+                        ldQty.push(rungSize)
+                        ldRest.push(true)
+                        ldLines.push(line.new(bar_index, rungLimit, bar_index + 1, rungLimit, color = dir > 0 ? color.green : color.red, style = line.style_dotted, width = rungSize))
+                limitsResting := true
+                alert(limitAlert("LIMIT", dir, ldQty.get(0), ldPx.get(0), sigStop, sigT1, ldOrderId + "-1", sigModel), alert.freq_once_per_bar_close)
+                if ldPx.size() > 1
+                    alert(limitAlert("LIMIT", dir, ldQty.get(1), ldPx.get(1), sigStop, sigT1, ldOrderId + "-2", sigModel), alert.freq_once_per_bar_close)
+                if ldPx.size() > 2
+                    alert(limitAlert("LIMIT", dir, ldQty.get(2), ldPx.get(2), sigStop, sigT1, ldOrderId + "-3", sigModel), alert.freq_once_per_bar_close)
             dayEntries  += 1
             lastOrderMs := time_close
             fnEntries   += 1
@@ -224,8 +371,12 @@ if barstate.isconfirmed
             bad := bad + "I3 position open after flatten time; "
         if math.abs(strategy.position_size) * MPC > math.max(capMicrosNow, apMaxMicros(i_profile))
             bad := bad + "I4 position above cap; "
-        if strategy.opentrades > 1
-            bad := bad + "I1 more than one open trade; "
+        if strategy.opentrades > (i_entryMode == "LADDER_LIMIT" ? 3 : 1)
+            bad := bad + "I1 too many open trades; "
+        if ldDir != 0 and strategy.position_size * ldDir < 0
+            bad := bad + "I1 position against the working limits; "
+        if ldDir != 0 and strategy.position_size != 0 and (ldDir > 0 ? close < ldStop : close > ldStop)
+            bad := bad + "H3 open beyond its stop; "
         if prevPosSize != 0 and strategy.position_size != 0 and math.sign(prevPosSize) != math.sign(strategy.position_size)
             bad := bad + "I1/AP-10 reversal without a flat bar; "
         if bad != ""
@@ -287,6 +438,14 @@ selfTestCases() =>
         fails.push("I1 flat (same side)")
     if flatOk(0.0, 0, 1, false) or not flatOk(0.0, 0, 2, false) or not flatOk(0.0, 0, int(na), false)
         fails.push("I1 flat (opposite side)")
+    // V7 ladder (same case as EntryLadderTest.longPutsThreeOnThePriceReachedFirst)
+    [tPx, tQty] = ladderPlan(1, 30000.0, 29996.0, 30004.0, 29990.0, 30010.0, 29982.0, 6, array.from(3, 2, 1), 0.25, 0.5, 250.0)
+    if tPx.size() != 3
+        fails.push("ladder rungs != 3")
+    else if tPx.get(0) != 30004.0 or tPx.get(2) != 29996.0 or tQty.get(0) != 3 or tQty.get(1) != 2 or tQty.get(2) != 1
+        fails.push("ladder 3/2/1")
+    if advisedQty(5, 0.5) != 2 or advisedQty(1, 0.5) != 1 or advisedQty(0, 0.5) != 0
+        fails.push("advisor size")
     // MLL emulation + profile envelope sanity (no plan numbers: relations only)
     if mllFloor(1000.0, 100.0, 1005.0) != 900.0 or mllFloor(1200.0, 100.0, 1005.0) != 1005.0
         fails.push("MLL floor")

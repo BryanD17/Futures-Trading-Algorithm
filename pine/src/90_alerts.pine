@@ -6,7 +6,9 @@
 // Message = {{strategy.order.alert_message}} exactly, webhook = the relay URL (Notifications tab only).
 // =============================================================================
 if barstate.islast
-    if i_tradingEnabled and not relayLive()
+    if i_entryMode != "MARKET_ON_CONFIRM"
+        log.warning("ENTRY_MODE " + i_entryMode + " is for backtest and chart use: every relay message stays a DRY RUN, even with tradingEnabled ON (runbook section 12).")
+    if i_tradingEnabled and i_entryMode == "MARKET_ON_CONFIRM" and not relayLive()
         log.warning("tradingEnabled is ON but the relay secret or accounts are still placeholders: every payload is a DRY RUN (key=<DRY_RUN>) that the relay rejects.")
     if not i_tradingEnabled
         log.info("Relay DRY RUN: tradingEnabled is OFF; order alerts carry key=<DRY_RUN> (rejected by the relay).")

@@ -25,7 +25,7 @@ import pine_parity  # noqa: E402
 YAML = os.path.join(REPO, "config", "lucid_profiles.yaml")
 SRC80 = os.path.join(REPO, "pine", "src", "80_strategy.pine")
 SRC10 = os.path.join(REPO, "pine", "src", "10_inputs.pine")
-DIST = os.path.join(REPO, "pine", "dist", "LucidICT_v6.pine")
+DIST = os.path.join(REPO, "pine", "dist", "LucidICT_v7.pine")
 ORACLE = os.path.join(REPO, "parity", "java_signals.csv")
 
 
@@ -239,6 +239,8 @@ class StrategyContractTest(unittest.TestCase):
         calls = self.order_calls()
         self.assertGreaterEqual(len(calls), 6)
         for fn, line, args in calls:
+            if fn == "strategy.cancel":   # takes no alert_message; 80 sends the CANCEL message with alert()
+                continue
             am = pine_lint.named_arg(pine_lint.split_args(args), "alert_message")
             self.assertIsNotNone(am, "{} at line {} has no alert_message".format(fn, line))
             self.assertTrue(am.startswith("orderAlert("), "{} at line {}: {}".format(fn, line, am))
@@ -246,6 +248,8 @@ class StrategyContractTest(unittest.TestCase):
     def test_entries_and_exits_shape(self):
         ents = self.lint.calls("strategy.entry")
         exits = self.lint.calls("strategy.exit")
+        self.assertEqual(len(ents), 3)
+        ents = [e for e in ents if "limit =" not in e[1]]     # the ladder entry: test_entry_ladder.py + lint L11
         self.assertEqual(len(ents), 2)
         for _, args, _ in ents:
             parts = pine_lint.split_args(args)
@@ -271,28 +275,29 @@ class StrategyContractTest(unittest.TestCase):
         """The hook moved to 75_payload.pine (Agent 04): same signature, last line falls back to a tag."""
         src75 = slurp(os.path.join(REPO, "pine", "src", "75_payload.pine"))
         self.assertRegex(src75, r"(?m)^orderAlert\(string kind, int dir, int qty, float stopPx, float tpPx, string why\) =>$")
-        body = src75[src75.index("\norderAlert("):]
+        self.assertIn("eventPayload(OrderEvent.new(kind, dir, qty, stopPx, tpPx, safeTxt(why)))", src75)
+        body = src75[src75.index("\neventPayload("):src75.index("// ---- THE HOOK")]
         last = [ln for ln in body.split("\n") if ln.startswith("    ")][-1].strip()
-        self.assertEqual(last, 'str.length(p) > 0 ? p : PAYLOAD_TAG + " " + BUILD_ID + " " + kind')
+        self.assertEqual(last, 'str.length(p) > 0 ? p : PAYLOAD_TAG + " " + BUILD_ID + " " + e.kind')
         self.assertNotRegex(pine_lint.strip_comments(slurp(SRC80)), r"(?m)^orderAlert\(")
 
     def test_invariant_guards_present(self):
         src = slurp(SRC80)
         for needle in ("strategy.risk.max_intraday_loss(apSoftDailyLoss(i_profile), strategy.cash)",
-                       "strategy.risk.max_intraday_filled_orders(i_maxEntries * 2)",
+                       "strategy.risk.max_intraday_filled_orders(i_maxEntries * (i_entryMode == \"LADDER_LIMIT\" ? 6 : 2))",
                        "entryTimeBlocked(time_close)", "spacingOk(lastOrderMs, time_close, i_minSecBetween)",
                        "dayEntries >= i_maxEntries", "flatOk(strategy.position_size, strategy.opentrades",
-                       "holdOk(strategy.opentrades.entry_time(0), time_close, i_minHoldSec)",
+                       "holdOk(strategy.opentrades.entry_time(strategy.opentrades - 1), time_close, i_minHoldSec)",
                        "bracketReason(dir, fillPx, sigStop, sigT1, TICK, i_minStopTicks, i_minT1Ticks)"):
             self.assertIn(needle, src)
         header = slurp(os.path.join(REPO, "pine", "src", "00_header.pine"))
-        self.assertIn("pyramiding = 0", header)
+        self.assertIn("pyramiding = 3, close_entries_rule = \"ANY\"", header)
         self.assertIn("process_orders_on_close = true", header)
 
     def test_profile_not_read_by_detectors(self):
         """I7: no file before 80 (except the generated inputs) reads the plan profile."""
         for name in sorted(os.listdir(os.path.join(REPO, "pine", "src"))):
-            if name[:2] in ("10", "80"):
+            if name[:2] in ("10", "80") or not name.endswith(".pine"):
                 continue
             code = pine_lint.strip_comments(slurp(os.path.join(REPO, "pine", "src", name)))
             self.assertNotRegex(code, r"\bi_profile\b|\bap[A-Z]\w*\(", name)

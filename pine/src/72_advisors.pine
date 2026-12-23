@@ -1,0 +1,25 @@
+// =============================================================================
+// 72_advisors — V7 size advisors: daily trend and manual gamma (docs/v7/SPEC.md H2: they can only make a
+// trade SMALLER; missing, stale or empty data = x1.0). Names and defaults mirror EngineConfig:
+// advisor.trend.mode, trend.emaDays, trend.againstMultiplier, gex.maxAgeHours, gex.negativeMultiplier.
+// =============================================================================
+// The PREVIOUS completed day: [1] + lookahead_on is the documented non-repainting pair (PINE_CONSTRAINTS C-03).
+[dPrevClose, dPrevEma] = request.security(syminfo.tickerid, "D", [close[1], ta.ema(close, i_trendLen)[1]], lookahead = barmerge.lookahead_on)
+
+trendAgainst(int dir) =>
+    bool against = false
+    if not na(dPrevClose) and not na(dPrevEma)
+        against := (dir > 0 and dPrevClose < dPrevEma) or (dir < 0 and dPrevClose > dPrevEma)
+    against
+
+// Manual gamma levels only count from the moment the owner says they were read until they are too old.
+gammaFresh(int t) =>
+    t >= i_gexAsOf and t - i_gexAsOf <= i_gexMaxAgeH * MS_HOUR
+
+gammaMult(int t) =>
+    i_gexRegime == "NEGATIVE" and gammaFresh(t) ? i_gexNegMult : 1.0
+
+// AdvisorChain.Result.quantity: floor, but never below 1 when there was at least 1, never above the request
+advisedQty(int requested, float mult) =>
+    int scaled = int(math.floor(requested * mult + 1e-9))
+    math.max(0, math.min(requested, math.max(math.min(1, requested), scaled)))
