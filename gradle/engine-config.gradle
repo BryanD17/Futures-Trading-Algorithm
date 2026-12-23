@@ -34,7 +34,7 @@ ext.engineConfigPrefixes = [
         // Agent 05.9 (opt-in LTF dealing-range machine)
         'range.',
         // V7 (docs/v7/SPEC.md)
-        'live.', 'advisor.', 'trend.', 'orderflow.', 'gex.', 'model.', 'follower.'
+        'live.', 'advisor.', 'trend.', 'orderflow.', 'gex.', 'model.', 'follower.', 'momentum.'
 ]
 
 /** System properties of THIS gradle JVM that belong to the engine. */

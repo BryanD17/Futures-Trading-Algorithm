@@ -46,7 +46,7 @@ class LadderHarness {
     }
 
     /** Fills by price; callbacks are queued and delivered by {@link #deliver} in any order. */
-    static final class FakeBroker implements BracketBroker {
+    static class FakeBroker implements BracketBroker {
         final Map<String, Resting> book = new LinkedHashMap<>();
         /** Reports of one order arrive in sequence; those of different orders in any order. */
         final List<Map.Entry<String, Runnable>> callbacks = new ArrayList<>();

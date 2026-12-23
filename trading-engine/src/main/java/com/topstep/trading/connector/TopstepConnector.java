@@ -1276,6 +1276,32 @@ public class TopstepConnector implements BracketBroker {
         return fetchBarsWithRetry(symbol, contractId, start, end, unit, unitNumber, BARS_MAX_ATTEMPTS).candles;
     }
 
+    /** 10 days hold at most 460 half hours: below the API's 1000 bars per request. */
+    private static final java.time.Duration THIRTY_MINUTE_CHUNK = java.time.Duration.ofDays(10);
+
+    /**
+     * No 10-day range is without trading, so an empty chunk is a failed request, not a closed market:
+     * a history with a silent hole would give wrong averages.
+     */
+    @Override
+    public java.util.List<Candle> fetchThirtyMinuteBars(String symbol, int days) throws Exception {
+        String contractId = symbolToContractId.get(symbol);
+        if (contractId == null) contractId = searchContract(symbol);
+        Instant end = Instant.now();
+        java.util.TreeMap<Instant, Candle> bars = new java.util.TreeMap<>();
+        for (Instant from = end.minus(java.time.Duration.ofDays(days)); from.isBefore(end); from = from.plus(THIRTY_MINUTE_CHUNK)) {
+            Instant to = from.plus(THIRTY_MINUTE_CHUNK).isBefore(end) ? from.plus(THIRTY_MINUTE_CHUNK) : end;
+            BarsFetch chunk = fetchBarsWithRetry(symbol, contractId, from, to, BAR_UNIT_MINUTE, 30, BARS_MAX_ATTEMPTS);
+            if (chunk.throttled || chunk.candles.isEmpty()) {
+                throw new IOException("no 30-minute bars for " + symbol + " from " + from + " to " + to
+                        + (chunk.throttled ? " (rate limited)" : ""));
+            }
+            for (Candle c : chunk.candles) bars.put(c.getTimestamp(), c);
+        }
+        Instant lastComplete = end.minus(java.time.Duration.ofMinutes(30));
+        return java.util.List.copyOf(bars.headMap(lastComplete, true).values());
+    }
+
     // ── AGENT-05.12: HTTP 429 backoff for bar fetches ──────────────────────
     //
     // LIVE 2026-09-29: the 7-day boot backfill got HTTP 429 on 29 MES and 14

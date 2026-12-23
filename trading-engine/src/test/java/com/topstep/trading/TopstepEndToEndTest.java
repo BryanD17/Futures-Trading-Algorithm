@@ -41,7 +41,7 @@ import java.util.function.BooleanSupplier;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * V7 as the owner runs it: config/profiles/practice.properties, the real LiveEngineRunner and the real TopstepConnector
+ * config/profiles/practice.properties (with live.strategy=V7, except where a test says otherwise), the real LiveEngineRunner and the real TopstepConnector
  * over HTTP against a stateful fake gateway on 127.0.0.1. The setup comes from the repo's real tape; what the market does
  * afterwards is scripted. Only market data is short-cut (the tape is handed to the connector's listeners).
  */
@@ -260,6 +260,11 @@ class TopstepEndToEndTest {
     /** @param practiceProfile false = every key at its default
      *  @param data the gamma file, the news file and the daily history exist */
     private void boot(boolean practiceProfile, boolean data) throws Exception {
+        if (practiceProfile) set("live.strategy", "V7");
+        bootAsConfigured(practiceProfile, data);
+    }
+
+    private void bootAsConfigured(boolean practiceProfile, boolean data) throws Exception {
         if (practiceProfile) set("engine.props", Path.of("../config/profiles/practice.properties").toString());
         set("gex.file", dir.resolve("gex.json").toString());
         set("news.calendarFile", dir.resolve("news.csv").toString());
@@ -287,7 +292,9 @@ class TopstepEndToEndTest {
     }
 
     /** Live bars from the tape until the engine sends its first order. */
-    private void tapeUntilAnOrderRests() throws Exception {
+    private void tapeUntilAnOrderRests() throws Exception { tapeUntil(() -> !exchange.entries().isEmpty()); }
+
+    private void tapeUntil(BooleanSupplier done) throws Exception {
         Candle gold = new Candle("MGC", LIVE_FROM, 4000, 4001, 3999, 4000, 10);
         connector.listeners.get("MGC").onCandle(gold);
         List<Candle> mes = tape("MES").stream().filter(c -> !c.getTimestamp().isBefore(LIVE_FROM)).toList();
@@ -299,7 +306,7 @@ class TopstepEndToEndTest {
             while (k < mes.size() && !mes.get(k).getTimestamp().isAfter(c.getTimestamp())) connector.listeners.get("MES").onCandle(mes.get(k++));
             connector.listeners.get("MNQ").onCandle(c);
             runner.getEventBusForTest().awaitIdle(20_000);
-            if (!exchange.entries().isEmpty()) return;
+            if (done.getAsBoolean()) return;
             if (c.getTimestamp().isAfter(LIVE_FROM.plus(6, ChronoUnit.HOURS))) break;
         }
         throw new AssertionError("no order; decisions " + decisions.stream().map(d -> d.getCandleTime() + " " + d.getGate() + " " + d.getReason()).toList());
@@ -390,6 +397,17 @@ class TopstepEndToEndTest {
         await("follower told", () -> followed.contains("CLOSED target"));
         assertThat(followed).startsWith("SYNCED {}", "FILL 1/1").anyMatch(f -> f.startsWith("REDUCED"));
         assertThat(log.toString(StandardCharsets.UTF_8)).doesNotContain("secret-session-token");
+    }
+
+    @Test
+    void theShippedProfileTradesMomentumAndOnlyLogsV7() throws Exception {
+        bootAsConfigured(true, true);
+        assertThat(fake.count("/api/History/retrieveBars")).as("30-minute history asked for, none served").isPositive();
+        assertThat(log.toString(StandardCharsets.UTF_8)).contains("strategy   MOMENTUM (1 MNQ", "/14 days of history) MISSING HISTORY",
+                "!! NO TRADES");
+        tapeUntil(() -> decisions.stream().anyMatch(d -> d.getGate().equals("SHADOW")));
+        assertThat(signals).isNotEmpty();
+        assertThat(exchange.ops).isEmpty();
     }
 
     @Test
