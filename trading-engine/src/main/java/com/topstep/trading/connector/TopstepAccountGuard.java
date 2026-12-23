@@ -16,9 +16,9 @@ import java.util.regex.Pattern;
  *       {@code PRAC-V2-...}) AND {@code simulated=true}.</li>
  *   <li>{@code SIMULATED}: any account with {@code simulated=true}, so also
  *       Trading Combine and Express Funded.</li>
- *   <li>{@code simulated=false} additionally needs
- *       {@code topstep.allowNonSimulated=true}; Topstep does not allow the API
- *       on Live Funded accounts at all.</li>
+ *   <li>{@code simulated=false} (real money) is always refused, whatever the
+ *       configuration says: Topstep does not allow the API on Live Funded
+ *       accounts (rule H6). The old {@code topstep.allowNonSimulated} key is ignored.</li>
  * </ul>
  */
 final class TopstepAccountGuard {
@@ -59,11 +59,8 @@ final class TopstepAccountGuard {
         if (!simulated.isBoolean()) {
             throw refuse(name, "TopstepX did not say whether it is simulated, so it cannot be proven safe");
         }
-        if (policy.equals("PRACTICE")
-                || !EngineConfig.current().getBoolean("topstep.allowNonSimulated", false)) {
-            throw refuse(name, "it is NOT simulated (real money). Topstep does not allow API trading on Live Funded "
-                    + "accounts (https://help.topstep.com/en/articles/11187768-topstepx-api-access)");
-        }
+        throw refuse(name, "it is NOT simulated (real money). Topstep does not allow API trading on Live Funded "
+                + "accounts (https://help.topstep.com/en/articles/11187768-topstepx-api-access)");
     }
 
     private static IOException refuse(String name, String why) {

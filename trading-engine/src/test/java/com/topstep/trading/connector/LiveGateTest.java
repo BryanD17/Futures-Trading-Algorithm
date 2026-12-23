@@ -85,7 +85,7 @@ class LiveGateTest {
         "EXPRESS-V2-1,  true,  SIMULATED, false, true",
         "LIVE-1,        false, SIMULATED, false, false",
         "LIVE-1,        null,  SIMULATED, true,  false",
-        "LIVE-1,        false, SIMULATED, true,  true",
+        "LIVE-1,        false, SIMULATED, true,  false",
         "PRAC-V2-1-2,   true,  ANY,       true,  false",
     })
     void guardMatrix(String name, String simulated, String policy, String nonSim, boolean allowed) throws Exception {

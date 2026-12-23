@@ -140,8 +140,8 @@ exists, setting `$env:TOPSTEP_ACCOUNT_ID` does NOTHING — the file's
 `accountId` wins. When Topstep rotates/replaces an account (e.g. a new
 PRAC account), update the FILE. The startup log prints which source was
 used and which account was resolved; the engine refuses to start unless
-the configured account exact-matches an active account, and refuses
-non-simulated accounts without `-Dtopstep.allowNonSimulated=true`.
+the configured account exact-matches an active account, and always refuses
+non-simulated (real-money) accounts (V7: `topstep.allowNonSimulated` is ignored).
 Always confirm the `Resolved trading account: ...` line before leaving
 the engine running.
 
