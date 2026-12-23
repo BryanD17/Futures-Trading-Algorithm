@@ -55,6 +55,19 @@ processResources {
     from(rootProject.file('config/lucid_profiles.yaml'))
 }
 
+// V7 backtest (docs/v7/BACKTEST.md): reads bar files, writes a report. Never connects to a broker.
+//   ./gradlew :trading-engine:backtestV7 --args="--mnq data/databento/mnq --mes data/databento/mes"
+// The owner's engine.properties is used only when named: -Pengine.props=<path>.
+tasks.register('backtestV7', JavaExec) {
+    group = 'verification'
+    description = 'Multi-year backtest of the real strategy on 1m bars'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.topstep.trading.backtest.v7.V7Backtest'
+    workingDir = rootProject.projectDir
+    maxHeapSize = '3g'
+    engineForwardedSystemProperties().each { k, v -> systemProperty k, v }
+}
+
 tasks.named('test') {
     useJUnitPlatform()
     // V5 Agent 01: forward EVERY engine -D flag (the shared prefix list in
