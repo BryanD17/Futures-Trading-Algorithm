@@ -80,3 +80,19 @@ the last two columns count only accounts that finished that fast. Starts are day
 
 With the edge removed, a 1-day account with 6 MNQ still passes 32% of the time and one with 1 MNQ 19%: at size, luck does most of the work.
 The daily loss is assumed to stop exactly at $1,000; real fills at 6 or more contracts would be worse.
+
+### 2-day account with a real 50% best-day rule
+
+Owner's clarification: total $3,000 to $3,200, best day at most 50% of the total. 50K, $2,000 end-of-day trail, $1,000 daily loss.
+Passes when the total is at least $3,000 and at least twice the best day.
+
+| MNQ | Stop for the day at +$1,500 | at +$1,600 | never |
+|---|---|---|---|
+| 1 | 67% | 66% | 65% |
+| 2 | 59% | 56% | 52% |
+| 3 | 51% | 50% | 41% |
+| 4 | 42% | 41% | 34% |
+| 6 | 37% | 36% | 28% |
+
+Passed within 2 days, stopping at +$1,600: 0%, 0.2%, 2.3%, 3.0%, 5.6% for 1, 2, 3, 4, 6 MNQ. With the winning-day lock and one MNQ: 71%.
+$1,200 intraday trail, stopping at +$1,600: 21%, 9%, 6% for 1, 2, 3 MNQ.
