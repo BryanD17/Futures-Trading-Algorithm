@@ -1,0 +1,307 @@
+//@version=6
+// Research only: no orders, no alerts. Runs on any intraday chart timeframe and logs result tables.
+// A. OTE pullback on the chart timeframe. Swing / trend-shift / fib-anchor logic follows
+//    "Smart Money Fibonacci OTE Engine" (c) ChartPrime, MPL 2.0 (https://mozilla.org/MPL/2.0/). FVG = standard 3-candle gap.
+// B. Opening-range breakout.  C. Intraday momentum outside the "noise area" (Zarattini, Aziz, Barbon 2024). B and C: 30m chart.
+indicator("V7 LAB2", overlay = true, max_bars_back = 2000)
+i_piv = input.int(10, "pivot length")
+i_htf = input.timeframe("240", "higher timeframe for the trend filter")
+const string NY = "America/New_York"
+float TK = syminfo.mintick
+float USD = syminfo.pointvalue
+int hm = hour(time, NY) * 60 + minute(time, NY)
+int hmc = hour(time_close, NY) * 60 + minute(time_close, NY)
+string hy = str.tostring(year(time, NY) % 100) + (month(time, NY) <= 6 ? "a" : "b")
+type Stat
+    string name
+    int n = 0
+    int w = 0
+    float s = 0.0
+    float sq = 0.0
+    float gp = 0.0
+    float gl = 0.0
+    float usd = 0.0
+    float peak = 0.0
+    float dd = 0.0
+    map<string, float> by
+    map<string, int> bn
+mk(string nm) => Stat.new(nm, by = map.new<string, float>(), bn = map.new<string, int>())
+method add(Stat this, float r, float usd, string k) =>
+    this.n += 1
+    this.w += r > 0.02 ? 1 : 0
+    this.s += r
+    this.sq += r * r
+    if r > 0
+        this.gp += r
+    else
+        this.gl -= r
+    this.usd += usd
+    this.peak := math.max(this.peak, this.usd)
+    this.dd := math.max(this.dd, this.peak - this.usd)
+    this.by.put(k, nz(this.by.get(k)) + r)
+    this.bn.put(k, (this.bn.contains(k) ? this.bn.get(k) : 0) + 1)
+    this.n
+method txt(Stat this) =>
+    string o = this.name + ": "
+    if this.n > 1
+        float m = this.s / this.n
+        float sd = math.sqrt(math.max(this.sq / this.n - m * m, 1e-9))
+        o += "n" + str.tostring(this.n) + " win" + str.tostring(100.0 * this.w / this.n, "#") + "% avg" + str.tostring(m, "#.###") + " PF" + str.tostring(this.gp / math.max(this.gl, 1e-9), "#.##") + " t" + str.tostring(m / (sd / math.sqrt(this.n)), "#.#") + " $" + str.tostring(this.usd, "#") + " dd" + str.tostring(this.dd, "#") + " |"
+        for k in this.by.keys()
+            o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.by.get(k), "#.#")
+    o
+// ---------------------------------------------------------------- A. OTE
+struct() =>
+    float ph = ta.pivothigh(high, i_piv, i_piv)
+    float pl = ta.pivotlow(low, i_piv, i_piv)
+    var float lh = na
+    var float ll = na
+    var int tr = 0
+    var float ah = na
+    var float al = na
+    float h0 = lh
+    float l0 = ll
+    if not na(ph)
+        lh := ph
+    if not na(pl)
+        ll := pl
+    if not na(ph) and not na(h0)
+        if ph > h0 and tr <= 0
+            tr := 1
+            al := ll
+            ah := ph
+    if not na(pl) and not na(l0)
+        if pl < l0 and tr >= 0
+            tr := -1
+            ah := lh
+            al := pl
+    if tr == 1 and not na(ph)
+        ah := math.max(ah, ph)
+    if tr == -1 and not na(pl)
+        al := math.min(al, pl)
+    [tr, ah, al]
+[tr, ah, al] = struct()
+[hTr, hA, hL] = request.security(syminfo.tickerid, i_htf, struct())
+var array<float> zt = array.new<float>()
+var array<float> zb = array.new<float>()
+var array<int> zd = array.new<int>()
+type Pos
+    int d = 0
+    float e = 0.0
+    float st = 0.0
+    float tg = 0.0
+    float r = 0.0
+    bool be = false
+    string k = ""
+const int NV = 16
+var array<Stat> sA = array.new<Stat>()
+var array<Pos> pA = array.new<Pos>()
+var array<string> usedA = array.new<string>()
+if barstate.isfirst
+    for v = 0 to NV - 1
+        string nm = (v % 2 == 0 ? "to-swing" : "to-0.5") + (int(v / 2) % 2 == 1 ? " BE" : "") + (int(v / 4) % 2 == 1 ? " +FVG" : "") + (int(v / 8) % 2 == 1 ? " +HTF" : "")
+        sA.push(mk(nm))
+        pA.push(Pos.new())
+        usedA.push("")
+var int oD = 0
+var float oE = na
+var float oS = na
+var float oSw = na
+var float oEq = na
+var bool oF = false
+var bool oH = false
+var string oK = ""
+bool endDay = hmc >= 1000 and hmc < 1080
+if barstate.isconfirmed
+    for v = 0 to NV - 1
+        Pos p = pA.get(v)
+        Stat q = sA.get(v)
+        bool now = false
+        if p.d == 0 and oD != 0 and oK != usedA.get(v)
+            bool ok = (int(v / 4) % 2 == 0 or oF) and (int(v / 8) % 2 == 0 or oH)
+            if ok and (oD > 0 ? low <= oE - TK : high >= oE + TK)
+                p.d := oD
+                p.e := oD > 0 ? math.min(open, oE) : math.max(open, oE)
+                p.st := oS
+                p.tg := v % 2 == 0 ? oSw : oEq
+                p.r := math.abs(oE - oS)
+                p.be := false
+                p.k := hy
+                usedA.set(v, oK)
+                now := true
+        if p.d != 0
+            float x = na
+            bool hitS = p.d > 0 ? low <= p.st : high >= p.st
+            bool hitT = not now and (p.d > 0 ? high >= p.tg : low <= p.tg)
+            if hitS
+                x := p.d > 0 ? math.min(p.st, now ? p.st : open) : math.max(p.st, now ? p.st : open)
+            else if hitT
+                x := p.tg
+            else if endDay
+                x := close
+            else if int(v / 2) % 2 == 1 and not p.be and not now and (p.d > 0 ? high - p.e : p.e - low) >= p.r
+                p.be := true
+                p.st := p.e
+            if not na(x)
+                float pts = (x - p.e) * p.d - 3 * TK
+                q.add(pts / p.r, pts * USD, p.k)
+                p.d := 0
+    if zt.size() > 0
+        for i = zt.size() - 1 to 0
+            if (zd.get(i) > 0 and close < zb.get(i)) or (zd.get(i) < 0 and close > zt.get(i))
+                zt.remove(i)
+                zb.remove(i)
+                zd.remove(i)
+    if low > high[2]
+        zt.push(low)
+        zb.push(high[2])
+        zd.push(1)
+    if high < low[2]
+        zt.push(low[2])
+        zb.push(high)
+        zd.push(-1)
+    if zt.size() > 40
+        zt.shift()
+        zb.shift()
+        zd.shift()
+    oD := 0
+    if tr != 0 and ah > al and ah - al >= 40 * TK and not (hmc >= 945 and hmc < 1080)
+        float rg = ah - al
+        float e = tr > 0 ? ah - 0.705 * rg : al + 0.705 * rg
+        if tr > 0 ? close > e : close < e
+            oD := tr
+            oE := e
+            oS := tr > 0 ? al - 4 * TK : ah + 4 * TK
+            oSw := tr > 0 ? ah : al
+            oEq := (ah + al) / 2
+            oH := hTr == tr
+            oK := str.tostring(tr) + str.tostring(ah) + "_" + str.tostring(al)
+            float zHi = tr > 0 ? ah - 0.618 * rg : al + 0.786 * rg
+            float zLo = tr > 0 ? ah - 0.786 * rg : al + 0.618 * rg
+            oF := false
+            if zt.size() > 0
+                for i = 0 to zt.size() - 1
+                    if zd.get(i) == tr and zb.get(i) <= zHi and zt.get(i) >= zLo
+                        oF := true
+// ---------------------------------------------------------------- B, C (30m chart, 09:30-16:00 ET)
+var array<Stat> sB = array.new<Stat>()
+if barstate.isfirst
+    sB.push(mk("ORB30 breakout to close"))
+    sB.push(mk("ORB30 with daily trend"))
+    sB.push(mk("NOISE momentum"))
+    sB.push(mk("NOISE with daily trend"))
+    sB.push(mk("NOISE long only"))
+    sB.push(mk("always long 10:00-16:00"))
+[dC, dE] = request.security(syminfo.tickerid, "D", [close[1], ta.ema(close, 20)[1]], lookahead = barmerge.lookahead_on)
+var float dayO = na
+var float prevC = na
+var float lastC = na
+var float orH = na
+var float orL = na
+var int orD = 0
+var float orE = na
+var float orS = na
+var bool orDone = false
+var float vN = 0.0
+var float vD = 0.0
+var int nD = 0
+var float nE = na
+var float bE = na
+var array<float> mv = array.new<float>(13 * 14, na)
+var int dayN = -1
+float cost = 4 * TK
+if timeframe.period == "30" and barstate.isconfirmed and hm >= 570 and hm < 960
+    int slot = int((hm - 570) / 30)
+    if slot == 0
+        dayN += 1
+        prevC := lastC
+        dayO := open
+        orH := high
+        orL := low
+        orD := 0
+        orDone := false
+        vN := 0
+        vD := 0
+        nD := 0
+    vN += hlc3 * volume
+    vD += volume
+    float vw = vN / math.max(vD, 1)
+    // ORB
+    if slot > 0 and not na(orH)
+        if orD == 0 and not orDone and slot < 12
+            bool up = high >= orH + TK
+            bool dn = low <= orL - TK
+            if up or dn
+                orD := up and dn ? (close > open ? -1 : 1) : up ? 1 : -1     // both sides in one bar: take the losing order
+                orE := orD > 0 ? math.max(orH + TK, open) : math.min(orL - TK, open)
+                orS := orD > 0 ? orL : orH
+                orDone := true
+                if up and dn
+                    float l = -(math.abs(orE - orS) + cost)
+                    float r0 = math.abs(orE - orS)
+                    sB.get(0).add(l / r0, l * USD, hy)
+                    if (dC > dE) == (orD > 0)
+                        sB.get(1).add(l / r0, l * USD, hy)
+                    orD := 0
+        else if orD != 0
+            float x = (orD > 0 ? low <= orS : high >= orS) ? (orD > 0 ? math.min(orS, open) : math.max(orS, open)) : slot == 12 ? close : na
+            if not na(x)
+                float pts = (x - orE) * orD - cost
+                float r0 = math.abs(orE - orS)
+                sB.get(0).add(pts / r0, pts * USD, hy)
+                if (dC > dE) == (orD > 0)
+                    sB.get(1).add(pts / r0, pts * USD, hy)
+                orD := 0
+    // noise area
+    float sg = 0.0
+    int c = 0
+    for j = 0 to 13
+        float m = mv.get(slot * 14 + j)
+        if not na(m)
+            sg += m
+            c += 1
+    if c == 14 and not na(prevC)
+        sg /= 14
+        float ub = math.max(dayO, prevC) * (1 + sg)
+        float lb = math.min(dayO, prevC) * (1 - sg)
+        int want = nD
+        if slot == 12
+            want := 0
+        else if close > ub and close > vw
+            want := 1
+        else if close < lb and close < vw
+            want := -1
+        else if nD > 0 and close < math.max(ub, vw) or nD < 0 and close > math.min(lb, vw)
+            want := 0
+        if want != nD
+            if nD != 0
+                float pts = (close - nE) * nD - cost
+                float rr = pts / dayO * 1000
+                sB.get(2).add(rr, pts * USD, hy)
+                if (dC > dE) == (nD > 0)
+                    sB.get(3).add(rr, pts * USD, hy)
+                if nD > 0
+                    sB.get(4).add(rr, pts * USD, hy)
+            nD := want
+            nE := close
+    if slot == 0
+        bE := close
+    if slot == 12
+        float pts = close - bE - cost
+        sB.get(5).add(pts / dayO * 1000, pts * USD, hy)
+        lastC := close
+    mv.set(slot * 14 + dayN % 14, math.abs(close / dayO - 1))
+var int t0 = time
+varip bool done = false
+if (barstate.islastconfirmedhistory or barstate.islast) and not done
+    done := true
+    log.info("LAB2 " + syminfo.ticker + " tf" + timeframe.period + " from " + str.format_time(t0, "yyyy-MM-dd") + " to " + str.format_time(time, "yyyy-MM-dd") + " htf" + i_htf)
+    string o = "L2A"
+    for v = 0 to NV - 1
+        o += "\n" + sA.get(v).txt()
+    log.info(o)
+    if timeframe.period == "30"
+        string b = "L2B"
+        for v = 0 to 5
+            b += "\n" + sB.get(v).txt()
+        log.info(b)
