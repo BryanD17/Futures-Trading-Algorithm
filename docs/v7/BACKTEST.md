@@ -169,8 +169,9 @@ full budget, so they do not depend on other trades.
   closes of earlier days restated on the new contract's scale. An advisor without data for a setup (not in the
   build, no historical file for those dates, still warming up) passes it unchanged. The report counts the setups an
   advisor had data for and says so in bold when that is none: such rows equal the plain strategy and test nothing.
-  The trend advisor needs 20 completed days first; the gamma advisor needs a history file covering the dates
-  (`-Dgex.file=<path>`), and today's file says nothing about past years.
+  The trend advisor needs 20 completed days first. The gamma advisor needs a history file covering the dates
+  (`-Dgex.file=<path>`); today's file says nothing about past years. The news advisor needs a calendar covering
+  the dates (`-Dnews.calendarFile=<path>`, see `NEWS.md`).
 - The strategy can approve a setup when price is already past its stop (seen once on MES in the repo's week). The
   live engine would fill and flatten at once; the backtest does the same.
 - Results of a lost account restart at $50,000, so "net $" is the sum over accounts, not one account's balance.
