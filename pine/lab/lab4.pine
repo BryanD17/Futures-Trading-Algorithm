@@ -139,8 +139,9 @@ if barstate.isconfirmed
                 s.bars := 0
                 s.state := 0
                 for x = 0 to NX - 1
-                    pM.get(si * NX + x).block := 0
-                    pM.get(si * NX + x).dayUsd := 0
+                    Pos p0 = pM.get(si * NX + x)
+                    p0.block := 0
+                    p0.dayUsd := 0
             s.bars += 1
             s.vn += hlc3 * volume
             s.vd += volume
