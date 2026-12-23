@@ -134,6 +134,13 @@ class SimSyntheticSignalFillIntegrationTest {
             assertThat(await(() -> gates.stream().anyMatch(g -> g.getGate().equals("WARMUP")), 3_000)).isTrue();
             assertThat(runner.getWarmupDroppedSignals()).isEqualTo(1);
 
+            // The market already trades through the stop (MGC last 2401, LONG stop 2401.5): refused, V7 flags off.
+            StrategySignalEvent dead = new StrategySignalEvent(SignalType.LONG_ENTRY, "MGC", OrderSide.BUY,
+                    2402.0, 2401.5, 2403.0, "price beyond stop", TradeTier.TIER_1, 1, 2.0, null, false, T0);
+            runner.getEventBusForTest().publish(dead);
+            assertThat(await(() -> gates.stream().anyMatch(g -> g.getGate().equals("PRICE")), 3_000)).isTrue();
+            assertThat(exec.getActiveOrdersList("MGC")).isEmpty();
+
             // An entry inside the 14:45–17:00 CT block is refused by the execution-path safety net.
             StrategySignalEvent late = new StrategySignalEvent(SignalType.LONG_ENTRY, "MGC", OrderSide.BUY,
                     2400.0, 2399.0, 2402.0, "no-entry block", TradeTier.TIER_1, 1, 2.0, null, false,
@@ -141,6 +148,45 @@ class SimSyntheticSignalFillIntegrationTest {
             runner.getEventBusForTest().publish(late);
             assertThat(await(() -> gates.stream().anyMatch(g -> g.getGate().equals("FLATTEN")), 3_000)).isTrue();
             assertThat(exec.getActiveOrdersList("MGC")).isEmpty();
+        } finally {
+            runner.stop();
+        }
+    }
+
+    /** V7: with the ladder on, the same wiring rests three limits and scales in. */
+    @Test
+    void ladderedSignalScalesInThroughTheRealSimWiring() throws Exception {
+        System.setProperty("entry.ladder.enabled", "true");
+        ScriptedConnector conn = new ScriptedConnector();
+        SimEngineRunner runner;
+        try {
+            runner = new SimEngineRunner(50_000.0,
+                    com.topstep.trading.strategy.stdvote.ScalpConfig.activeRiskLimits(), conn);
+        } finally {
+            System.clearProperty("entry.ladder.enabled");
+        }
+        Thread t = new Thread(runner::start, "sim-ladder-under-test");
+        t.setDaemon(true);
+        t.start();
+        try {
+            assertThat(await(runner::isRunning, 10_000)).isTrue();
+            for (String sym : conn.subs.keySet()) {
+                double p = basePrice(sym);
+                conn.emit(bar(sym, T0, p, p + 2, p - 2, p + 1));
+            }
+            StrategySignalEvent sig = new StrategySignalEvent(SignalType.LONG_ENTRY, "MNQ", OrderSide.BUY,
+                    20000.0, 19985.0, 20060.0, "ladder", TradeTier.TIER_1, 6, 4.0, null, false, T0);
+            sig = sig.withSnapshot(new com.topstep.trading.advice.SetupSnapshot("MNQ", OrderSide.BUY, T0, 20000, 19985,
+                    20030, 20060, 19996, 20004, 19990, 20010, 6, Map.of()));
+            runner.getEventBusForTest().publish(sig);
+            ExecutionEngine exec = runner.getExecutionEngine();
+            assertThat(await(() -> exec.getActiveOrdersList("MNQ").size() == 3, 5_000)).isTrue();
+            conn.emit(bar("MNQ", T0.plusSeconds(60), 20005, 20006, 20000, 20002));
+            assertThat(runner.getAccountState().getPosition("MNQ").getQuantity()).isEqualTo(5);
+            assertThat(runner.getAccountState().getPosition("MNQ").getAvgEntryPrice()).isEqualTo(20002.4);
+            conn.emit(bar("MNQ", T0.plusSeconds(120), 20005, 20031, 20004, 20030));
+            assertThat(runner.getAccountState().getPosition("MNQ").getQuantity()).isEqualTo(2);
+            assertThat(exec.getActiveOrdersList("MNQ")).isEmpty();
         } finally {
             runner.stop();
         }

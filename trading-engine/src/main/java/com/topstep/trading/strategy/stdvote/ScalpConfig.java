@@ -156,7 +156,12 @@ public final class ScalpConfig {
      * unchanged legacy {@link RiskLimits#topstep50k()}.
      */
     public static RiskLimits activeRiskLimits() {
-        return isEnabled() ? RiskLimits.topstep50kScalp() : RiskLimits.topstep50k();
+        RiskLimits limits = isEnabled() ? RiskLimits.topstep50kScalp() : RiskLimits.topstep50k();
+        // V7: with the ladder on, entry.ladder.maxContracts IS the per-trade size policy. The account-level
+        // total (below Topstep's own micro limit) and the $ risk budget still bound it.
+        if (!cfg().getBoolean("entry.ladder.enabled", false)) return limits;
+        return limits.withMaxContracts(Math.min(cfg().getInt("entry.ladder.maxContracts", 6),
+                limits.getMaxTotalContracts()));
     }
 
     /**

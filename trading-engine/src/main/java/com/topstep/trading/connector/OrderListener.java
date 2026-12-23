@@ -15,6 +15,8 @@ public interface OrderListener {
     /**
      * Called when an order status is updated.
      * This is the primary method for lambda-based listeners.
+     *
+     * @param fillQty contracts filled SINCE the previous update of this order (PARTIALLY_FILLED / FILLED)
      */
     void onOrderUpdate(String orderId, OrderStatus status, Double fillPrice, Integer fillQty);
 

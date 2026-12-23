@@ -207,6 +207,7 @@ public class SimEngineRunner {
                 WarmupGuard.Tracker w = warmup;
                 if (w != null) w.onCandle(candle.getSymbol(), candle.getTimestamp());
                 chartEngine.onCandle(candle);
+                entryPlanner.advisors().onCandle(candle);
                 strategyContext.setCurrentTime(candle.getTimestamp());
                 executionEngine.onNewCandle(candle);
                 publishSetupDecision(candle);
@@ -301,6 +302,7 @@ public class SimEngineRunner {
             // AGENT-05 (V5 RC-15): synchronous warm boot done -> later candles
             // are LIVE; warmup completes when every required feed delivered
             // one live candle, or after warmup.timeoutSeconds with a WARN.
+            entryPlanner.seedDaily(required);
             warmup.beginLive();
             warmupCompletedAt = java.time.Instant.now();
             warmupComplete = true;
@@ -335,6 +337,7 @@ public class SimEngineRunner {
         }
 
         paused.set(true);
+        executionEngine.cancelLadders("engine paused");
         System.out.println("\n⏸ SIM engine PAUSED");
         System.out.println("  No new signals will be processed");
         System.out.println("  Current equity: $" + String.format("%.2f", accountState.getEquity()));
@@ -372,6 +375,7 @@ public class SimEngineRunner {
         System.out.println("=".repeat(60));
 
         running.set(false);
+        executionEngine.cancelLadders("engine stopped");
 
         // Finalize any in-progress HTF candles before shutdown
         if (multiEngine != null) {
@@ -417,6 +421,7 @@ public class SimEngineRunner {
             // candle this runner processes (single-instrument path; the
             // multi-engine path feeds the chart via its candle tap).
             chartEngine.onCandle(candle);
+            entryPlanner.advisors().onCandle(candle);
 
             // Update context time
             strategyContext.setCurrentTime(candle.getTimestamp());
@@ -461,6 +466,9 @@ public class SimEngineRunner {
                 signal.getSymbol(), 0.0, false, java.time.Instant.now()));
     }
 
+    /** V7: advisors + entry ladder; returns the approved order untouched while every V7 key is off. */
+    private final com.topstep.trading.entry.EntryPlanner entryPlanner = new com.topstep.trading.entry.EntryPlanner();
+
     private void handleStrategySignal(StrategySignalEvent signal) {
         publishSignalDecision(signal, "SIGNAL received");
         // ── WARMUP GUARD (V5 RC-15, deterministic): nothing trades until
@@ -502,6 +510,23 @@ public class SimEngineRunner {
             return;
         }
 
+        // V7: a ladder is ONE entry — nothing else on the symbol while it rests or its position is open.
+        if (executionEngine.hasLadder(signal.getSymbol())
+                || entryPlanner.settings().ladder() && accountState.hasPosition(signal.getSymbol())) {
+            System.out.println("\n⏭ Signal SKIPPED - entry or position already exists for " + signal.getSymbol());
+            return;   // the latch is freed by the close of what exists
+        }
+
+        // An entry whose stop the market has already reached would fill and be stopped out at once.
+        double lastPrice = executionEngine.getLastPrice(signal.getSymbol());
+        if (com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
+            String why = "PRICE: last price " + lastPrice + " is already at or beyond the stop " + signal.getStopPrice();
+            System.out.println("\n❌ Signal DENIED: " + why);
+            publishGate(signal, "PRICE", why, lastPrice, signal.getStopPrice());
+            releaseLatch(signal, "price beyond the stop");
+            return;
+        }
+
         // Evaluate against risk limits
         RiskDecision decision = riskEngine.evaluate(signal, accountState, riskLimits);
 
@@ -512,9 +537,26 @@ public class SimEngineRunner {
             // Submit order to execution engine. The signal's candle time
             // lets the engine replay a candle that raced ahead of this
             // (async) handler, so the fill is never lost (RC-17).
-            Order order = decision.getOrder();
-            executionEngine.submitOrder(order, signal.getStopPrice(), signal.getTargetPrice(),
-                    signal.getCandleTime());
+            com.topstep.trading.entry.EntryPlanner.Decision entry = entryPlanner.plan(signal, decision.getOrder(),
+                    riskLimits.getRiskPerTrade(), accountState, riskLimits);
+            if (!entry.advice().advices().isEmpty()) {
+                System.out.println("  " + entry.advisorSummary());
+                publishGate(signal, "ADVISOR", entry.advisorSummary(), entry.advice().sizeMultiplier(), entry.advice().target());
+            }
+            if (entry.skip()) {
+                releaseLatch(signal, "advisor skip");
+                return;
+            }
+            if (entry.plan() != null) {
+                java.time.Instant at = signal.getCandleTime();
+                executionEngine.submitLadder(entry.plan().rungs().stream().map(r -> Order.builder()
+                        .symbol(signal.getSymbol()).side(signal.getSide()).type(com.topstep.trading.domain.OrderType.LIMIT)
+                        .quantity(r.quantity()).limitPrice(r.price()).build()).toList(), entry.plan(), signal.getTier(),
+                        at, at == null ? null : at.plus(java.time.Duration.ofMinutes(entryPlanner.settings().ttlMinutes())));
+            } else {
+                executionEngine.submitOrder(entry.order(), signal.getStopPrice(), signal.getTargetPrice(),
+                        signal.getCandleTime());
+            }
             publishSignalDecision(signal, "APPROVED: " + decision.getReason());
 
             // Record signal context for trade journal enrichment

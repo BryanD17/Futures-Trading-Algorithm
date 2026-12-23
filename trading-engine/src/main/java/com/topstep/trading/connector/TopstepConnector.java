@@ -164,6 +164,9 @@ public class TopstepConnector implements BracketBroker {
     static class PendingOrder {
         /** AGENT-05: terminal-callback attempts that threw (fill-loss guard). */
         int callbackFailures = 0;
+        /** V7: contracts / notional already reported to the listener (order poller thread only). */
+        int reportedQty = 0;
+        double reportedNotional = 0;
         final String orderId;
         final String symbol;
         final int quantity;
@@ -319,6 +322,12 @@ public class TopstepConnector implements BracketBroker {
                     // Check order status (2 = Filled, 3 = Cancelled)
                     int status = orderNode.has("status") ? orderNode.get("status").asInt() : 0;
 
+                    // V7 (H3): an order that fills in parts is reported part by part, so every part gets its
+                    // stop now and not when the whole order is done (which may be never: 3 = cancelled).
+                    if (status == 1 || status == 3) {
+                        reportPartialFill(orderId, pending, orderNode);
+                    }
+
                     if (status == 2) { // Filled
                         double fillPrice = orderNode.has("filledPrice")
                             ? orderNode.get("filledPrice").asDouble()
@@ -353,7 +362,11 @@ public class TopstepConnector implements BracketBroker {
                         // the callback is retried on the next poll(s); only
                         // after FILL_CALLBACK_ATTEMPTS failures is it dropped,
                         // at ERROR with a counter.
-                        if (deliverTerminalUpdate(orderId, pending, OrderStatus.FILLED, fillPrice, fillQty)) {
+                        // V7: only what earlier partial reports did not cover.
+                        int newQty = Math.max(0, fillQty - pending.reportedQty);
+                        double newPrice = newQty == 0 ? fillPrice
+                            : incrementPrice(pending, fillPrice, fillQty, newQty);
+                        if (deliverTerminalUpdate(orderId, pending, OrderStatus.FILLED, newPrice, newQty)) {
                             pendingOrders.remove(orderId);
                             orderListeners.remove(orderId);
                         }
@@ -394,6 +407,35 @@ public class TopstepConnector implements BracketBroker {
             // AGENT-05: swallowed on the signal->order path (DIAGNOSIS_V5 §5) — log ERROR + EngineTelemetry.error(site, e) counter
             logger.error("Error in pollOrderStatuses: {}", e.getMessage());
         }
+    }
+
+    /**
+     * V7: tell the listener about contracts filled since the last report as PARTIALLY_FILLED (quantity =
+     * the increase). A listener that throws gets the same increase again on the next poll.
+     */
+    void reportPartialFill(String orderId, PendingOrder pending, JsonNode orderNode) {
+        int filled = Math.min(pending.quantity, orderNode.path("fillVolume").asInt(orderNode.path("filledSize").asInt(0)));
+        int increase = filled - pending.reportedQty;
+        if (increase <= 0 || pending.listener == null) return;
+        double average = orderNode.path("filledPrice").asDouble(orderNode.path("fillPrice")
+                .asDouble(orderNode.path("avgFillPrice").asDouble(pending.limitPrice)));
+        if (!(average > 0)) average = pending.limitPrice;
+        double price = incrementPrice(pending, average, filled, increase);
+        logger.info("Order {} PARTIALLY FILLED: +{} ({}/{}) @ {}", orderId, increase, filled, pending.quantity, price);
+        try {
+            pending.listener.onOrderUpdate(orderId, OrderStatus.PARTIALLY_FILLED, price, increase);
+        } catch (RuntimeException e) {
+            fillListenerFailures.incrementAndGet();
+            com.topstep.trading.event.EngineTelemetry.error("TopstepConnector.partialFillListener", e);
+            return;
+        }
+        pending.reportedNotional += price * increase;
+        pending.reportedQty = filled;
+    }
+
+    /** The broker gives the average over the whole order; this is the average of the new part only. */
+    private static double incrementPrice(PendingOrder p, double average, int filled, int increase) {
+        return p.reportedQty == 0 ? average : (average * filled - p.reportedNotional) / increase;
     }
 
     /**

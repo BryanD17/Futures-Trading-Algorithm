@@ -120,6 +120,29 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         }
     }
 
+    /** V7: ladder contracts joined the position; their stop is already working. */
+    @Override
+    public void onScaledIn(BracketOrderManager.BracketOrder bracket, int quantity, double price, boolean first) {
+        int signed = bracket.isLong() ? quantity : -quantity;
+        Position pos = accountState.getPosition(bracket.symbol);
+        if (first || pos == null) {
+            accountState.addPosition(new Position(bracket.symbol, signed, price));
+        } else {
+            pos.updateWithFill(signed, price);
+        }
+    }
+
+    /** V7: one of the ladder's stops filled and others at the same price are still working. */
+    @Override
+    public void onStopLegFilled(BracketOrderManager.BracketOrder bracket, int quantity, double price) {
+        double pnl = LiveEngineRunner.calculatePnl(bracket.symbol, bracket.entryPrice, price, quantity,
+                bracket.entrySide);
+        recordLiveTrade(bracket, price, quantity, pnl, "Stop loss filled (part)", true);
+        accountState.recordRealizedPnL(pnl);
+        Position pos = accountState.getPosition(bracket.symbol);
+        if (pos != null) pos.updateWithFill(bracket.isLong() ? -quantity : quantity, price);
+    }
+
     @Override
     public void onStopMovedToBreakeven(BracketOrderManager.BracketOrder bracket, double newStopPrice) {
         System.out.println("  [RISK FREE] Stop moved to breakeven: " + newStopPrice);

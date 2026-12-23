@@ -307,6 +307,88 @@ public class ExecutionEngine {
         replayMissedCandles(order.getSymbol(), signalCandleTime);
     }
 
+    /**
+     * V7: rest every rung of ONE entry. The symbol gets one set of levels (shared stop, shared targets)
+     * whatever fills, and the rungs live and die together.
+     *
+     * @param expiresAt market time after which unfilled rungs are cancelled (SIM); null = never
+     */
+    public synchronized void submitLadder(List<Order> rungs, com.topstep.trading.entry.LadderPlan plan,
+                                          TradeTier tier, Instant signalCandleTime, Instant expiresAt) {
+        String symbol = rungs.get(0).getSymbol();
+        EnhancedOrderLevels levels = new EnhancedOrderLevels(plan.rungs().get(0).price(), plan.stop(),
+                plan.finalTarget(), plan.side(), plan.quantity(), tier != null ? tier : TradeTier.TIER_1,
+                new double[0][]);
+        levels.ladder = plan;
+        levels.ladderExpiresAt = expiresAt;
+        orderLevels.put(symbol, levels);
+        rungs.forEach(this::submitOrder);
+        replayMissedCandles(symbol, signalCandleTime);
+    }
+
+    /** V7: true while a laddered entry rests or its position is open. */
+    public boolean hasLadder(String symbol) {
+        EnhancedOrderLevels l = orderLevels.get(symbol);
+        return l != null && l.ladder != null;
+    }
+
+    /** V7: cancel the resting rungs of every SIM ladder (pause / stop). Open positions keep their levels. */
+    public synchronized void cancelLadders(String reason) {
+        for (String symbol : new ArrayList<>(activeOrders.keySet())) {
+            if (hasLadder(symbol)) cancelRungs(symbol, "LADDER", "LADDER: " + reason, null);
+        }
+    }
+
+    /** Cancel what still rests of the symbol's ladder; an entry that never filled also frees the strategy. */
+    private void cancelRungs(String symbol, String gate, String reason, Instant at) {
+        List<Order> orders = activeOrders.remove(symbol);
+        if (orders == null || orders.isEmpty()) return;
+        int contracts = 0;
+        for (Order o : orders) {
+            orderAgeBars.remove(o.getOrderId());
+            o.updateStatus(OrderStatus.CANCELED);
+            contracts += o.getQuantity();
+        }
+        System.out.println("[ExecutionEngine] " + reason + " (" + symbol + ", " + contracts + " unfilled)");
+        boolean open = accountState.hasPosition(symbol);
+        if (!open) orderLevels.remove(symbol);
+        if (eventBus == null) return;
+        Instant t = at != null ? at : Instant.now();
+        com.topstep.trading.event.EngineTelemetry.publish(eventBus, new com.topstep.trading.event.GateDecisionEvent(
+                symbol, t, null, "ORDER_RESTING", gate, reason, contracts, Double.NaN));
+        if (!open) eventBus.publish(new PositionClosedEvent(symbol, 0.0, false, t));
+    }
+
+    /**
+     * SIM ladder exits for one candle. A bar cannot say what it did first, so the unfavourable order is
+     * assumed: stop before target, and on a bar that filled a rung only its CLOSE can reach a target.
+     */
+    private void checkLadder(Candle c, EnhancedOrderLevels l) {
+        String symbol = c.getSymbol();
+        if (accountState.hasPosition(symbol) && (l.isLong ? c.getLow() <= l.currentStopPrice
+                                                          : c.getHigh() >= l.currentStopPrice)) {
+            return;   // checkStopTargetHits closes it
+        }
+        boolean closeOnly = c.getTimestamp().equals(l.ladderFilledAt);
+        if (l.ladderT1Reached || !l.ladder.reachedT1(closeOnly ? c.getClose() : c.getHigh(),
+                                                     closeOnly ? c.getClose() : c.getLow())) {
+            return;
+        }
+        l.ladderT1Reached = true;
+        cancelRungs(symbol, "LADDER", "LADDER: T1 reached, remaining limits cancelled", c.getTimestamp());
+        if (!accountState.hasPosition(symbol)) return;
+        Position position = accountState.getPosition(symbol);
+        int quantity = l.ladder.t1Quantity(Math.abs(position.getQuantity()));
+        if (quantity > 0) {
+            executePartialClose(position, quantity, l.ladder.t1(), c.getTimestamp(), "Partial profit at T1");
+        }
+        if (!l.ladder.singleTarget()) {
+            double be = l.ladder.breakeven(position.getAvgEntryPrice(), ContractSpecs.tickSize(symbol));
+            l.currentStopPrice = l.isLong ? Math.max(be, l.currentStopPrice) : Math.min(be, l.currentStopPrice);
+            l.stopMovedToBreakeven = true;
+        }
+    }
+
     private void replayMissedCandles(String symbol, Instant after) {
         if (!simulationEnabled || after == null) return;
         java.util.Deque<Candle> recent = recentCandles.get(symbol);
@@ -321,6 +403,8 @@ public class ExecutionEngine {
             System.out.println("[ExecutionEngine] replaying " + symbol + " candle " + c.getTimestamp()
                     + " for an order submitted after it arrived (fill race guard)");
             checkOrderFills(c);
+            EnhancedOrderLevels levels = orderLevels.get(symbol);
+            if (levels != null && levels.ladder != null) checkLadder(c, levels);
             checkStopTargetHits(c);
         }
     }
@@ -389,6 +473,10 @@ public class ExecutionEngine {
             expireStaleOrders(candle);
 
             // Check for partial profit targets
+            EnhancedOrderLevels ladderLevels = orderLevels.get(candle.getSymbol());
+            if (ladderLevels != null && ladderLevels.ladder != null) {
+                checkLadder(candle, ladderLevels);
+            }
             checkPartialProfitTargets(candle);
 
             // Check for trailing stop updates
@@ -595,32 +683,42 @@ public class ExecutionEngine {
             return;
         }
 
+        // V7: on the bar that filled a rung, a target only counts when the bar CLOSED beyond it.
+        boolean closeOnly = levels.ladder != null && candle.getTimestamp().equals(levels.ladderFilledAt);
+        double highForTarget = closeOnly ? candle.getClose() : candle.getHigh();
+        double lowForTarget = closeOnly ? candle.getClose() : candle.getLow();
+
+        // T1 at the close of the fill bar: that bar's low / high came before the stop moved to breakeven.
+        boolean movedAtClose = closeOnly && levels.ladderT1Reached;
+        double lowForStop = movedAtClose ? candle.getClose() : candle.getLow();
+        double highForStop = movedAtClose ? candle.getClose() : candle.getHigh();
+
         boolean exitTriggered = false;
         double exitPrice = 0;
         String exitReason = "";
 
         if (levels.isLong) {
             // Check stop hit (below stop price)
-            if (candle.getLow() <= levels.currentStopPrice) {
+            if (lowForStop <= levels.currentStopPrice) {
                 exitTriggered = true;
                 exitPrice = levels.currentStopPrice;
                 exitReason = levels.stopMovedToBreakeven ? "Breakeven stop hit" : "Stop hit";
             }
             // Check final target hit (above target price)
-            else if (candle.getHigh() >= levels.finalTargetPrice) {
+            else if (highForTarget >= levels.finalTargetPrice) {
                 exitTriggered = true;
                 exitPrice = levels.finalTargetPrice;
                 exitReason = "Final target hit";
             }
         } else {
             // Check stop hit (above stop price)
-            if (candle.getHigh() >= levels.currentStopPrice) {
+            if (highForStop >= levels.currentStopPrice) {
                 exitTriggered = true;
                 exitPrice = levels.currentStopPrice;
                 exitReason = levels.stopMovedToBreakeven ? "Breakeven stop hit" : "Stop hit";
             }
             // Check final target hit (below target price)
-            else if (candle.getLow() <= levels.finalTargetPrice) {
+            else if (lowForTarget <= levels.finalTargetPrice) {
                 exitTriggered = true;
                 exitPrice = levels.finalTargetPrice;
                 exitReason = "Final target hit";
@@ -651,7 +749,13 @@ public class ExecutionEngine {
         EnhancedOrderLevels levels = orderLevels.get(order.getSymbol());
         if (levels != null) {
             levels.entryPrice = fillPrice;
-            levels.riskDistance = Math.abs(fillPrice - levels.originalStopPrice);
+            if (levels.ladder != null) {
+                Position p = accountState.getPosition(order.getSymbol());
+                levels.entryPrice = p.getAvgEntryPrice();
+                levels.originalQuantity = Math.abs(p.getQuantity());
+                levels.ladderFilledAt = fillTime;
+            }
+            levels.riskDistance = Math.abs(levels.entryPrice - levels.originalStopPrice);
 
             // Calculate partial target prices based on R-multiples
             if (levels.partialTargets != null) {
@@ -751,6 +855,12 @@ public class ExecutionEngine {
      * per leg (recordRealizedPnL), so it is not booked again here.
      */
     private void completeTrade(String symbol, PositionLedger ledger, Instant exitTime) {
+        if (simulationEnabled && hasLadder(symbol)) {
+            List<Order> rest = activeOrders.remove(symbol);   // the trade is over: no rung may open a new one
+            if (rest != null) {
+                rest.forEach(o -> { orderAgeBars.remove(o.getOrderId()); o.updateStatus(OrderStatus.CANCELED); });
+            }
+        }
         ledgers.remove(symbol);
         double pnl = ledger.pnl;
         String notes;
@@ -854,6 +964,14 @@ public class ExecutionEngine {
         if (orderTtlBars <= 0) return;
         List<Order> orders = activeOrders.get(candle.getSymbol());
         if (orders == null || orders.isEmpty()) return;
+        if (hasLadder(candle.getSymbol())) {
+            Instant until = orderLevels.get(candle.getSymbol()).ladderExpiresAt;
+            if (until != null && !candle.getTimestamp().isBefore(until)) {
+                cancelRungs(candle.getSymbol(), "ORDER_TTL", "LADDER: entry.ladder.ttlMinutes passed", candle.getTimestamp());
+                ttlCancels.incrementAndGet();
+            }
+            return;
+        }
         for (Order order : orders) {
             int age = orderAgeBars.merge(order.getOrderId(), 1, Integer::sum);
             if (age > orderTtlBars) {
@@ -890,6 +1008,10 @@ public class ExecutionEngine {
     /** 14:45–17:00 CT: cancel resting entries, flatten open SIM positions at the close. */
     private void applyFlattenSafetyNet(Candle candle) {
         String symbol = candle.getSymbol();
+        if (hasLadder(symbol)) {
+            cancelRungs(symbol, "FLATTEN", "FLATTEN: resting ladder cancelled inside the 14:45-17:00 CT no-entry block",
+                    candle.getTimestamp());
+        }
         List<Order> orders = activeOrders.get(symbol);
         if (orders != null) {
             for (Order order : orders) {
@@ -1113,6 +1235,11 @@ public class ExecutionEngine {
         List<PartialTarget> partialTargets;
         boolean stopMovedToBreakeven;
         boolean trailingStopActive;
+        /** V7: set for a laddered entry; its T1 / breakeven rules replace the R-multiple partials. */
+        com.topstep.trading.entry.LadderPlan ladder;
+        Instant ladderExpiresAt;
+        Instant ladderFilledAt;
+        boolean ladderT1Reached;
 
         public EnhancedOrderLevels(double entryPrice, double stopPrice, double targetPrice,
                                    OrderSide side, int quantity, TradeTier tier) {

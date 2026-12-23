@@ -723,6 +723,8 @@ public final class StdvOteStrategy implements TradingStrategy {
             return;
         }
         setup.pdArrayInOte = edge.getAsDouble();
+        setup.pdArrayLow = setup.fvg.getBottom();
+        setup.pdArrayHigh = setup.fvg.getTop();
         setup.pdArrayKind = pdKind;
         if (reactionConfirmed) {
             setup.state = SetupState.OTE_ARMED;
@@ -910,6 +912,7 @@ public final class StdvOteStrategy implements TradingStrategy {
                     tier, sizeRequest, rr,
                     new double[][] {{ rr, 1.0 }}, false);
         }
+        signal = signal.withSnapshot(SetupSnapshots.of(setup, signal, t1Price, tickSize));
         if (eventBus != null) {
             eventBus.publish(signal);
         }
