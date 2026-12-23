@@ -19,14 +19,16 @@ final class BootSummary {
     /** @param strategy what may send orders; a status that contains MISSING means it cannot trade */
     static String of(String account, String strategy, EntryPlanner.Settings entry, List<String> advisorStatus, boolean followerRunning) {
         List<String> l = new ArrayList<>();
-        boolean momentum = !strategy.equals(LiveStrategy.V7.name());
+        boolean combined = strategy.startsWith(LiveStrategy.COMBINED.name());
+        boolean momentum = !combined && !strategy.equals(LiveStrategy.V7.name());
         l.add("account    " + account);
         l.add("strategy   " + strategy);
         if (momentum) l.add("           V7 only logs (SHADOW): of what follows only the news pause touches momentum");
-        l.add("entry      " + (entry.ladder()
+        if (combined) l.add("           of what follows only the news pause touches the trades");
+        l.add("entry      " + (!combined && entry.ladder()
                 ? "ladder " + Arrays.stream(entry.weights()).mapToObj(String::valueOf).collect(Collectors.joining("-"))
                         + ", at most " + entry.maxContracts() + " contracts, unfilled limits cancelled after " + entry.ttlMinutes() + " min"
-                : "one limit order (ladder OFF)"));
+                : combined ? "one limit order (no ladder)" : "one limit order (ladder OFF)"));
         l.addAll(advisorStatus);
         if (advisorStatus.stream().noneMatch(s -> s.startsWith("model"))) {
             l.add("model      " + (AdvisorChain.configuredMode("model") == SignalAdvisor.Mode.OFF ? "OFF" : "MISSING: not part of this build"));
@@ -35,7 +37,7 @@ final class BootSummary {
         List<String> missing = l.stream().filter(s -> s.contains("MISSING") && !s.startsWith("strategy")).map(s -> s.split(" ")[0]).toList();
         StringBuilder sb = new StringBuilder("\n==================== V7 BOOT SUMMARY ====================\n");
         l.forEach(s -> sb.append("  ").append(s).append('\n'));
-        if (strategy.contains("MISSING")) sb.append("  !! NO TRADES: price history is missing; stop and start again to load it once more\n");
+        if (strategy.contains("MISSING")) sb.append("  !! NO ").append(combined ? "MOMENTUM " : "").append("TRADES: price history is missing; stop and start again to load it once more\n");
         sb.append(missing.isEmpty() ? "  data       nothing missing\n"
                 : "  !! DATA MISSING for " + String.join(", ", missing) + ": trades pass those checks unchanged\n");
         return sb.append("=========================================================\n").toString();

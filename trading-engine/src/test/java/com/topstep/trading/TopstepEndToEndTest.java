@@ -400,7 +400,26 @@ class TopstepEndToEndTest {
     }
 
     @Test
-    void theShippedProfileTradesMomentumAndOnlyLogsV7() throws Exception {
+    void theShippedProfileTradesARealV7SetupAtTheCombinedSize() throws Exception {
+        bootAsConfigured(true, true);
+        assertThat(log.toString(StandardCharsets.UTF_8)).contains("practice account: YES", "strategy   COMBINED (model 1", "phase EVAL",
+                "limits +$1550 / -$1000", "at most 5 MNQ and $550 risk a trade");
+        tapeUntilAnOrderRests();
+        StrategySignalEvent s = signals.get(signals.size() - 1);
+        int contracts = (int) Math.min(5, Math.floor(550 / (2 * Math.abs(s.getEntryPrice() - s.getStopPrice()))));
+        assertThat(exchange.entries()).as("one limit, no ladder").hasSize(1).allMatch(r -> r.size == contracts && r.price == s.getEntryPrice());
+        trade(s.getEntryPrice(), 100, contracts);
+        assertThat(exchange.orders.values()).anyMatch(r -> r.open() && r.type == 4 && r.price == s.getStopPrice());
+        trade(s.getStopPrice(), 100, 0);
+        await("flat", exchange::flat);
+        double pnl = runner.getAccountState().getRealizedPnL();
+        assertThat(pnl).isBetween(-550.0, -1.0).isCloseTo(exchange.cash * 2, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(Files.readString(dir.resolve("combined.state"))).contains("owner=V7", "phaseProfit=" + pnl);
+    }
+
+    @Test
+    void underMomentumTheShippedProfileOnlyLogsV7() throws Exception {
+        set("live.strategy", "MOMENTUM");
         bootAsConfigured(true, true);
         assertThat(fake.count("/api/History/retrieveBars")).as("30-minute history asked for, none served").isPositive();
         assertThat(log.toString(StandardCharsets.UTF_8)).contains("strategy   MOMENTUM (1 MNQ", "/14 days of history) MISSING HISTORY",

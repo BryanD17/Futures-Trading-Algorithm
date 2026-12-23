@@ -97,8 +97,10 @@ public class LiveEngineRunner {
 
     /** The one strategy whose signals may become orders. An unreadable value throws here, before any connection. */
     private final LiveStrategy liveStrategy = LiveStrategy.fromConfig();
-    /** Null unless {@code live.strategy=MOMENTUM}. */
+    /** Null under {@code live.strategy=V7}. */
     private final MomentumTrader momentum;
+    /** Shared size and daily limits; null unless {@code live.strategy=COMBINED}. */
+    private final com.topstep.trading.risk.CombinedLimits combined;
 
     /** V5 Agent 01 wiring check: set at the first candle this runner sees. */
     private final AtomicBoolean firstCandleSeen = new AtomicBoolean(false);
@@ -265,7 +267,13 @@ public class LiveEngineRunner {
 
         // Initialize account
         this.accountState = new AccountState(effectiveStartingBalance);
-        this.riskLimits = riskLimits;
+        this.combined = liveStrategy == LiveStrategy.COMBINED ? newCombinedLimits(riskLimits.getMaxDailyLoss()) : null;
+        this.riskLimits = combined == null ? riskLimits : riskLimits.toBuilder()
+                .riskPerTrade(combined.settings().maxRisk())
+                .maxDailyLoss(combined.settings().maxDailyLoss())
+                .maxContracts(com.topstep.trading.risk.CombinedLimits.MAX_CONTRACTS)
+                .build();
+        riskLimits = this.riskLimits;
 
         if (isExpressAccount) {
             System.out.println("═══════════════════════════════════════════════════════════════");
@@ -297,6 +305,9 @@ public class LiveEngineRunner {
                     this::notifyPositionClosed, () -> follower, new LiveBracketListener.UnansweredCloses() {
                 @Override public boolean bookIfFlat(String symbol) { return bookUnansweredClose(symbol); }
                 @Override public void bookReversed(BracketOrderManager.BracketOrder b) { bookReversedClose(b); }
+                @Override public void resultUnknown(String symbol) {
+                    if (combined != null) combined.unknownResult(symbol + " was closed and its exit was never reported", clock.instant());
+                }
             }));
             // AGENT-05.11: the stop protects the POSITION's size, never a
             // bookkeeping counter (LIVE 2026-09-29: qty 0 after a partial).
@@ -410,7 +421,7 @@ public class LiveEngineRunner {
             }
         }
 
-        this.momentum = liveStrategy == LiveStrategy.MOMENTUM ? newMomentumTrader() : null;
+        this.momentum = liveStrategy == LiveStrategy.V7 ? null : newMomentumTrader();
 
         // Chart-in-memory wiring: register tradeable instruments' tick sizes
         // (sourced from InstrumentCharacteristics — never invented values).
@@ -448,6 +459,9 @@ public class LiveEngineRunner {
                 if (running.get()) {
                     candleHousekeeping(c);
                 }
+                if (combined != null && isLive(c.getTimestamp()) && MomentumTrader.SYMBOL.equals(c.getSymbol()) && !c.isPartial()) {
+                    enforceCombinedLimits(c);   // first, so that a decision of the same candle sees an ended day
+                }
                 if (momentum != null) momentum.onCandle(c);   // replayed ones too: they build today's bars
             });
             stdvOteMultiEngine.setChartEngine(chartEngine);
@@ -466,7 +480,11 @@ public class LiveEngineRunner {
         this.riskCalculator = livePath.calculator();
         // AGENT-05.10: the strategy sizes from the budget the risk engine will
         // use (null provider = static riskPerTrade = the proven path).
-        this.strategyContext.setRiskBudgetProvider(livePath.budgetProviderOrNull());
+        this.strategyContext.setRiskBudgetProvider(combined == null ? livePath.budgetProviderOrNull()
+                : (symbol, tier, staticRisk) -> this.riskLimits.getRiskPerTrade());
+        if (combined != null && livePath.phaseAware()) {
+            throw new IllegalStateException("live.strategy=COMBINED needs risk.phaseAware=false (it has its own trade size)");
+        }
 
         // Register lifecycle with the facade for dashboard access
         EngineFacade.getInstance().initializeLifecycle(lifecycle);
@@ -486,6 +504,11 @@ public class LiveEngineRunner {
         // still-unfilled entry at the broker (order TTL stays the backstop).
         // Under MOMENTUM a V7 setup owns no order, so its end must not cancel the momentum entry.
         if (momentum == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
+        if (combined != null) {
+            eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, e -> {
+                if (v7HasTheTrade()) handleSetupCancelled(e);
+            });
+        }
 
         System.out.println("\n" + "!".repeat(60));
         System.out.println("! LIVE ENGINE INITIALIZED - account " + account + " !");
@@ -617,6 +640,7 @@ public class LiveEngineRunner {
                     System.err.println("❌ ERROR startup broker reconciliation failed: " + e.getMessage()
                             + " — periodic reconciliation will retry");
                 }
+                if (combined != null) resumeCombined();
                 syncFollower();
             }
 
@@ -897,6 +921,7 @@ public class LiveEngineRunner {
      * existing-position skips): their genuine close events arrive later.
      */
     private void releaseUnexecutedSignal(StrategySignalEvent signal, String why) {
+        if (combined != null && signal.getStrategy() == LiveStrategy.MOMENTUM) return;   // the latch is V7's
         System.out.println("[SignalRelease] " + signal.getSymbol() + ": " + why
                 + " — releasing strategy latch (no order/position created)");
         publishSignalDecision(signal, why);
@@ -955,25 +980,147 @@ public class LiveEngineRunner {
     private void printBootSummary() {
         System.out.println(BootSummary.of(
                 connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(),
-                momentum == null ? liveStrategy.name() : momentum.status(), entryPlanner.settings(),
+                combined != null ? combined.status(clock.instant(), riskLimits.getRiskPerTrade()) + ", momentum: " + momentum.history().replaceFirst("\\)", "")
+                        : momentum == null ? liveStrategy.name() : momentum.status(), entryPlanner.settings(),
                 entryPlanner.advisors().status(clock.instant(),
                         stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : List.of(DEFAULT_SYMBOL)),
                 follower != LeaderEvents.NONE));
     }
 
-    // ── live.strategy=MOMENTUM ──────────────────────────────────────────
+    // ── live.strategy=MOMENTUM and COMBINED ──────────────────────────────────────────
 
     private MomentumTrader newMomentumTrader() {
         if (stdvOteMultiEngine == null || !stdvOteMultiEngine.getActiveSymbols().contains(MomentumTrader.SYMBOL)
                 || !(connector instanceof BracketBroker)) {
-            throw new IllegalStateException("live.strategy=MOMENTUM needs engine.multiInstrument=true with "
+            throw new IllegalStateException("live.strategy=" + liveStrategy + " needs engine.multiInstrument=true with "
                     + MomentumTrader.SYMBOL + " in stdvote.symbols.active");
         }
         if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
-            throw new IllegalStateException("live.strategy=MOMENTUM needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
+            throw new IllegalStateException("live.strategy=" + liveStrategy + " needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
         }
+        if (combined != null) return MomentumTrader.forCombined(new MomentumEngine());
         return new MomentumTrader(new MomentumEngine(), config.getBoolean("momentum.profitLock", false),
-                config.getDouble("momentum.maxDailyProfit", 0));
+                config.getDouble("momentum.maxDailyProfit", 0), orderStore.resolveSibling("momentum.state"));
+    }
+
+    // ── live.strategy=COMBINED ──────────────────────────────────────────
+
+    private com.topstep.trading.risk.CombinedLimits newCombinedLimits(double accountDailyLoss) {
+        var limits = new com.topstep.trading.risk.CombinedLimits(
+                com.topstep.trading.risk.CombinedLimits.Settings.fromConfig(accountDailyLoss),
+                orderStore.resolveSibling(com.topstep.trading.risk.CombinedLimits.STATE_FILE), accountState::startNewTradingDay);
+        accountState.setRealizedListener(pnl -> limits.booked(pnl, clock.instant()));
+        return limits;
+    }
+
+    /** V7 opened the current (or latest) trade. An adopted position of unknown origin is left to momentum, which closes it. */
+    private boolean v7HasTheTrade() { return combined != null && combined.owner() == LiveStrategy.V7; }
+
+    /** The position or entry order that keeps every new entry out, or null. */
+    private String openTrade() {
+        for (Position p : accountState.getPositions().values()) {
+            if (!p.isFlat()) return "a trade is open (" + p.getSymbol() + " " + p.getQuantity() + ")";
+        }
+        return ladders().isActive(MomentumTrader.SYMBOL) || !executionEngine.getActiveOrders().isEmpty() ? "an entry order rests" : null;
+    }
+
+    private boolean isLive(Instant candleTime) {
+        WarmupGuard.Tracker w = warmup;
+        return running.get() && w != null && w.dropReason(candleTime, null) == null
+                && !WarmupGuard.isStaleSignal(candleTime, clock.instant(), STALE_SIGNAL_THRESHOLD_SECONDS);
+    }
+
+    /**
+     * The shared daily limits and the phase target. While a limit is hit, every call cancels what rests and closes what is
+     * open, so a close that failed is repeated with the next candle; its stop stays until the broker accepted the close.
+     *
+     * @param c the MNQ candle to value the open position with, null = the last price
+     */
+    private void enforceCombinedLimits(Candle c) {
+        if (!combinedResumed) resumeCombined();
+        String why = combined.check(clock.instant(), openPnl(c, true), openPnl(c, false));
+        if (why != null) {
+            if (ladders().isActive(MomentumTrader.SYMBOL)) ladders().cancelAll(why);
+            if (accountState.getPositions().keySet().stream().anyMatch(this::isManaged)) flattenAllPositions("COMBINED " + why);
+        }
+        if (combinedResumed) combined.exposed(openTrade() != null || unbookedCloses.get() > 0);
+    }
+
+    private volatile boolean combinedResumed;
+
+    /** Is the trade that was open at the last stop still there? Asked again while the broker's view is not available. */
+    private void resumeCombined() {
+        BracketBroker.BrokerSnapshot view = brokerView();
+        if (view == null) return;
+        combined.afterStart(!view.positions.isEmpty(), clock.instant());
+        combinedResumed = true;
+    }
+
+    /** False for an observe-only position: the owner's own trade. */
+    private boolean isManaged(String symbol) {
+        BracketOrderManager.BracketOrder b = bracketManager.getBracket(symbol);
+        return b == null || !b.observeOnly;
+    }
+
+    /** $ of the open positions at the best or worst price of the candle, before fees. */
+    private double openPnl(Candle c, boolean best) {
+        double sum = 0;
+        for (Position p : accountState.getPositions().values()) {
+            String symbol = p.getSymbol();
+            if (p.isFlat() || !isManaged(symbol)) continue;
+            double price = c == null || !symbol.equals(c.getSymbol()) ? executionEngine.getLastPrice(symbol)
+                    : p.isLong() == best ? c.getHigh() : c.getLow();
+            if (price > 0) sum += calculatePnl(symbol, p.getAvgEntryPrice(), price, Math.abs(p.getQuantity()), p.getSide());
+        }
+        return sum;
+    }
+
+    private final Object combinedEntryLock = new Object();
+
+    /**
+     * May this signal become an entry? The caller holds {@link #combinedEntryLock} until the entry is sent.
+     *
+     * @return the signal at its COMBINED size, or null (logged, never queued)
+     */
+    private StrategySignalEvent admitCombined(StrategySignalEvent signal) {
+        String why = combinedResumed ? combined.check(clock.instant(), 0, 0) : "the broker's positions are not known yet";
+        if (why != null) return refuseCombined(signal, "DAY_LIMIT", why, true);
+
+        why = openTrade();
+        if (why != null) {
+            // A V7 setup whose own trade is open keeps waiting for the end of that trade.
+            return refuseCombined(signal, "POSITION", "one position at a time: " + why, !v7HasTheTrade());
+        }
+        BracketBroker.BrokerSnapshot view = brokerView();
+        if (view == null) return refuseCombined(signal, "POSITION", "the broker's view is not available", true);
+        if (!view.positions.isEmpty() || !view.ordersFor(signal.getSymbol()).isEmpty()) {
+            return refuseCombined(signal, "POSITION", "one position at a time: the broker still shows " + view.positions + " "
+                    + view.ordersFor(signal.getSymbol()), true);
+        }
+        if (signal.getStrategy() == LiveStrategy.MOMENTUM) return signal;   // sized by MomentumTrader
+
+        double points = Math.abs(signal.getEntryPrice() - signal.getStopPrice());
+        double risk = riskLimits.getRiskPerTrade();
+        int contracts = com.topstep.trading.risk.CombinedLimits.contracts(points, risk);
+        if (contracts < 1) {
+            return refuseCombined(signal, "SIZE", String.format("SIZE: a stop of %.2f points risks more than $%.0f with one contract", points, risk), true);
+        }
+        return signal.withQuantity(contracts);
+    }
+
+    private StrategySignalEvent refuseCombined(StrategySignalEvent signal, String gate, String why, boolean release) {
+        System.out.println("\n⏭ " + signal.getStrategy() + " " + signal.getSide() + " " + signal.getSymbol() + " SKIPPED: " + why);
+        publishGate(signal, gate, why, signal.getEntryPrice(), signal.getStopPrice());
+        if (release) releaseLatch(signal, gate);
+        return null;
+    }
+
+    /** The day limits are checked by {@link com.topstep.trading.risk.CombinedLimits}; the risk engine keeps every other check. */
+    private RiskLimits combinedRiskLimits() {
+        RiskLimits l = riskLimits;
+        // Room for one full trade until the day limit is hit: the tested size does not shrink on a losing day.
+        // Profit target 0 = off: the phase target counts from the start of the phase, not of the engine.
+        return l.toBuilder().maxDailyLoss(l.getMaxDailyLoss() + l.getRiskPerTrade()).profitTarget(0).build();
     }
 
     /** The narrow view of this runner that the momentum strategy works with. */
@@ -982,25 +1129,31 @@ public class LiveEngineRunner {
 
         @Override public Instant now() { return clock.instant(); }
 
-        @Override public boolean isLive(Instant candleTime) {
-            WarmupGuard.Tracker w = warmup;
-            return running.get() && w != null && w.dropReason(candleTime, null) == null
-                    && !WarmupGuard.isStaleSignal(candleTime, clock.instant(), STALE_SIGNAL_THRESHOLD_SECONDS);
+        @Override public boolean isLive(Instant candleTime) { return LiveEngineRunner.this.isLive(candleTime); }
+
+        @Override public String otherTrade() {
+            String open = v7HasTheTrade() ? openTrade() : null;
+            return open == null ? null : "V7 was first, " + open;
         }
 
+        @Override public boolean stopped() { return combined != null && combined.blocked(clock.instant()) != null; }
+
         @Override public int position() {
+            if (v7HasTheTrade()) return 0;
             BracketOrderManager.BracketOrder b = bracketManager.getBracket(SYMBOL);
             Position p = accountState.getPosition(SYMBOL);
             return p == null || (b != null && b.observeOnly) ? 0 : p.getQuantity();   // observe-only: the owner's own trade
         }
 
-        @Override public boolean entryResting() {
+        @Override public boolean entryResting() { return !v7HasTheTrade() && anyEntryResting(); }
+
+        private boolean anyEntryResting() {
             return ladders().isActive(SYMBOL) || !executionEngine.getActiveOrdersList(SYMBOL).isEmpty();
         }
 
         @Override public String busy() {
             if (accountState.hasPosition(SYMBOL) || bracketManager.hasBracket(SYMBOL)) return "a position is still open";
-            if (entryResting()) return "an order still rests";
+            if (anyEntryResting()) return "an order still rests";
             BracketBroker.BrokerSnapshot snap = brokerView();
             if (snap == null) return "the broker's view is not available";
             if (snap.position(SYMBOL) != null) return "the broker still shows " + snap.position(SYMBOL);
@@ -1064,6 +1217,7 @@ public class LiveEngineRunner {
             if (held == null && (!tracked || !view.stopsFor(symbol, exit).isEmpty()) && !bookUnansweredClose(symbol) && !tracked) {
                 System.err.println("[LIVE] ERROR " + symbol + " released: nobody reported how it was closed, P&L unknown");
                 accountState.closePosition(symbol);
+                if (combined != null) combined.unknownResult(symbol + " was closed and its exit was never reported", clock.instant());
             }
             return false;
         }
@@ -1205,7 +1359,8 @@ public class LiveEngineRunner {
         }
 
         // Only the strategy named by live.strategy trades; what the other one wanted is logged.
-        if (signal.getStrategy() != liveStrategy) {
+        boolean mayTrade = combined != null ? MomentumTrader.SYMBOL.equals(signal.getSymbol()) : signal.getStrategy() == liveStrategy;
+        if (!mayTrade) {
             String why = "SHADOW: live.strategy=" + liveStrategy + ", " + signal.getStrategy() + " signal not executed ("
                     + signal.getSide() + " " + signal.getQuantity() + " @ " + signal.getEntryPrice() + ")";
             System.out.println("\n👁 " + signal.getSymbol() + " " + why);
@@ -1234,8 +1389,8 @@ public class LiveEngineRunner {
         }
 
         boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM;
-        // V7 setups get the news pause from their advisors; momentum has none, so the pause is asked here.
-        String newsPause = isMomentum ? entryPlanner.advisors().entryBlock(clock.instant()) : null;
+        // V7 setups get the news pause from their advisors; momentum and COMBINED use none, so the pause is asked here.
+        String newsPause = isMomentum || combined != null ? entryPlanner.advisors().entryBlock(clock.instant()) : null;
         if (newsPause != null) {
             System.out.println("\n❌ LIVE Signal DENIED: " + newsPause);
             publishGate(signal, "NEWS", newsPause, Double.NaN, Double.NaN);
@@ -1243,6 +1398,18 @@ public class LiveEngineRunner {
             return;
         }
 
+        if (combined == null) {
+            placeEntry(signal, isMomentum);
+            return;
+        }
+        // Signals arrive on several threads: the second of two simultaneous ones must see the order of the first.
+        synchronized (combinedEntryLock) {
+            StrategySignalEvent admitted = admitCombined(signal);
+            if (admitted != null) placeEntry(admitted, isMomentum);
+        }
+    }
+
+    private void placeEntry(StrategySignalEvent signal, boolean isMomentum) {
         String symbol = signal.getSymbol();
         TradeTier newTier = signal.getTier();
 
@@ -1311,7 +1478,7 @@ public class LiveEngineRunner {
 
         // An entry whose stop the market has already reached would fill and be stopped out at once.
         double lastPrice = executionEngine.getLastPrice(signal.getSymbol());
-        if (entryPlanner.settings().ladder() && com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
+        if ((entryPlanner.settings().ladder() || combined != null) && com.topstep.trading.entry.EntryPlanner.stopAlreadyReached(signal.getSide(), signal.getStopPrice(), lastPrice)) {
             String why = "PRICE: last price " + lastPrice + " is already at or beyond the stop " + signal.getStopPrice();
             System.out.println("\n❌ Signal DENIED: " + why);
             publishGate(signal, "PRICE", why, lastPrice, signal.getStopPrice());
@@ -1350,7 +1517,7 @@ public class LiveEngineRunner {
         // risk.haltOnProfitTarget (LIVE true) refuses entries once the TRACKED
         // realized P&L since engine start reaches the profit target.
         com.topstep.trading.risk.LiveRiskPath.Decision riskStep =
-                livePath.evaluate(signal, accountState, riskLimits, riskEngine);
+                livePath.evaluate(signal, accountState, combined == null ? riskLimits : combinedRiskLimits(), riskEngine);
         if (riskStep.deniedBeforeEngine()) {
             String layer = riskStep.deniedBy() == com.topstep.trading.risk.LiveRiskPath.DeniedBy.PHASE_AWARE_GATE
                     ? "PhaseAwareRiskCalculator" : "profit-target halt";
@@ -1370,7 +1537,11 @@ public class LiveEngineRunner {
                 " (zone=" + riskStep.zone() + ", quality=" + riskStep.setupQuality() + ")");
             System.out.println("  Quantity: " + signal.getQuantity() + " | " + decision.getReason());
 
-            com.topstep.trading.entry.EntryPlanner.Decision entry = entryPlanner.plan(signal, decision.getOrder(),
+            // COMBINED sends the tested size: no ladder, and no advisor changes size or target.
+            com.topstep.trading.entry.EntryPlanner.Decision entry = combined != null
+                    ? new com.topstep.trading.entry.EntryPlanner.Decision(false, decision.getOrder(), null,
+                            com.topstep.trading.advice.AdvisorChain.Result.UNCHANGED)
+                    : entryPlanner.plan(signal, decision.getOrder(),
                     riskStep.effectiveBudget(), accountState, riskLimits);
             if (!entry.advice().advices().isEmpty()) {
                 System.out.println("  " + entry.advisorSummary());
@@ -1382,13 +1553,15 @@ public class LiveEngineRunner {
             }
             // A momentum entry is a ladder of ONE limit: that path survives a crash, a lost response and a fill that
             // races its cancel. One target means no partial and no breakeven.
-            com.topstep.trading.entry.LadderPlan plan = isMomentum
+            com.topstep.trading.entry.LadderPlan plan = isMomentum || combined != null
                     ? com.topstep.trading.entry.EntryPlanner.singleRung(signal, entry.order()) : entry.plan();
             if (plan != null && ladders() != null) {
                 executionEngine.recordSignalContext(symbol, newTier, parseConfluenceFromReason(signal.getReason()));
                 publishSignalDecision(signal, "APPROVED: ladder " + plan.rungs());
+                if (combined != null) combined.opening(signal.getStrategy());
                 ladders().submit(signal, plan, isMomentum ? MomentumTrader.ENTRY_TTL_MINUTES : entryPlanner.settings().ttlMinutes());
                 if (paused.get() || killSwitchActive.get()) ladders().cancelAll("paused / kill switch");   // pressed meanwhile
+                if (combined != null && combined.blocked(clock.instant()) instanceof String why) ladders().cancelAll(why);
                 printAccountStatus();
                 return;
             }
@@ -1913,7 +2086,10 @@ public class LiveEngineRunner {
 
         // Check daily loss limit
         double dailyPnl = accountState.getNetDailyPnl();
-        if (dailyPnl <= -riskLimits.getDailyLossLimit()) {
+        if (combined != null) {
+            // The candles do this once a minute; here for a loss booked in between. It ends the day, not the engine.
+            if (dailyPnl <= -riskLimits.getDailyLossLimit()) enforceCombinedLimits(null);
+        } else if (dailyPnl <= -riskLimits.getDailyLossLimit()) {
             System.out.println("\n❌ DAILY LOSS LIMIT BREACHED!");
             System.out.println("  Daily PnL: $" + String.format("%.2f", dailyPnl));
             System.out.println("  Limit: $" + String.format("%.2f", riskLimits.getDailyLossLimit()));
@@ -1938,7 +2114,7 @@ public class LiveEngineRunner {
         }
 
         // Check for profit target
-        if (riskEngine.hasMetProfitTarget(accountState, riskLimits)) {
+        if (combined == null && riskEngine.hasMetProfitTarget(accountState, riskLimits)) {
             System.out.println("\n🎉 PROFIT TARGET REACHED!");
             System.out.println("  Total PnL: $" + String.format("%.2f", accountState.getRealizedPnL()));
             // Don't stop - just notify. User can decide to stop.
@@ -2039,8 +2215,9 @@ public class LiveEngineRunner {
         // Check current killzone phase
         KillzonePhase currentPhase = killzoneClock.getKillzonePhase(now);
         // Killzones are a V7 rule; a momentum entry ends after 3 candles anyway.
-        boolean isKillzoneClosing = momentum == null && (currentPhase == KillzonePhase.CLOSING);
-        boolean isOutsideKillzone = momentum == null && !killzoneClock.isInKillzone(now);
+        boolean killzoneRule = momentum == null || v7HasTheTrade();
+        boolean isKillzoneClosing = killzoneRule && (currentPhase == KillzonePhase.CLOSING);
+        boolean isOutsideKillzone = killzoneRule && !killzoneClock.isInKillzone(now);
 
         // Get all active orders across all symbols
         Map<String, Order> activeOrders = executionEngine.getActiveOrders();
@@ -2220,6 +2397,22 @@ public class LiveEngineRunner {
         }
     }
 
+    /** Closing orders the broker accepted whose fill has not been reported yet. */
+    private final java.util.concurrent.atomic.AtomicInteger unbookedCloses = new java.util.concurrent.atomic.AtomicInteger();
+    private static final long BOOK_ON_STOP_MS = 6_000;
+
+    /** Before the connection goes: the result of the last close belongs into the saved day. Fills are polled every 2 s. */
+    private void saveDayOnStop() {
+        if (momentum == null) return;
+        try {
+            for (long end = System.nanoTime() + BOOK_ON_STOP_MS * 1_000_000; unbookedCloses.get() > 0 && System.nanoTime() < end; ) Thread.sleep(50);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        momentum.saveDay();
+        if (combinedResumed) combined.exposed(openTrade() != null || unbookedCloses.get() > 0);
+    }
+
     /** One market order for the whole position; its fill is booked when the broker reports it. */
     private void submitClose(Position position, String reason) throws Exception {
         String symbol = position.getSymbol();
@@ -2230,12 +2423,20 @@ public class LiveEngineRunner {
         Position closed = new Position(symbol, position.getQuantity(), position.getAvgEntryPrice());
         Instant openedAt = position.getOpenedAt();
         Order closeOrder = new Order(symbol, closeSide, OrderType.MARKET, closedQty, 0.0 /* no price */);
-        String orderId = connector.submitOrder(closeOrder, (id, status, price, qty) -> {
-            if (status == OrderStatus.FILLED && price != null) {
-                System.out.println("  ✓ Closed " + symbol + " at $" + price);
-                bookFlatten(closed, openedAt, price, reason);
-            }
-        });
+        unbookedCloses.incrementAndGet();
+        String orderId;
+        try {
+            orderId = connector.submitOrder(closeOrder, (id, status, price, qty) -> {
+                if (status == OrderStatus.FILLED && price != null) {
+                    System.out.println("  ✓ Closed " + symbol + " at $" + price);
+                    bookFlatten(closed, openedAt, price, reason);
+                    unbookedCloses.decrementAndGet();
+                }
+            });
+        } catch (Exception e) {
+            unbookedCloses.decrementAndGet();
+            throw e;
+        }
         System.out.println("  Closing " + symbol + " x " + position.getQuantity() + " (Order: " + orderId + ")");
     }
 
@@ -2360,6 +2561,7 @@ public class LiveEngineRunner {
         // Cancel pending orders
         System.out.println("Cancelling pending orders...");
         cancelPendingOrders();
+        saveDayOnStop();
 
         // Cancel any working brackets and clear tracked positions instead of
         // submitting new market orders during shutdown.
@@ -2506,6 +2708,7 @@ public class LiveEngineRunner {
      * published its own GateDecisionEvent (with numbers) — no duplicate row.
      */
     private void releaseLatch(StrategySignalEvent signal, String why) {
+        if (combined != null && signal.getStrategy() == LiveStrategy.MOMENTUM) return;   // the latch is V7's
         System.out.println("[SignalRelease] " + signal.getSymbol() + ": " + why
                 + " — releasing strategy latch (no order/position created)");
         eventBus.publish(new com.topstep.trading.event.PositionClosedEvent(
@@ -2579,7 +2782,10 @@ public class LiveEngineRunner {
     public ExecutionEngine getExecutionEngine() { return executionEngine; }
     public RiskLimits getRiskLimits() { return riskLimits; }
     /** Swap in updated limits (tighten-only validation lives in EngineFacade.updateRiskSettings). */
-    public void setRiskLimits(RiskLimits limits) { this.riskLimits = limits; }
+    public void setRiskLimits(RiskLimits limits) {
+        this.riskLimits = limits;
+        if (combined != null) combined.tightenDailyLoss(limits.getMaxDailyLoss());
+    }
     public boolean isRunning() { return running.get(); }
     /** start() is still connecting / loading history. */
     public boolean isStarting() { return starting.get(); }

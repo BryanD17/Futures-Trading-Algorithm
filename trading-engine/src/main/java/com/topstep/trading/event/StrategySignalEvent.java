@@ -153,6 +153,12 @@ public class StrategySignalEvent extends BaseEvent {
                 tier, quantity, riskRewardRatio, partialProfitTargets, wasPromoted, candleTime, snapshot, strategy);
     }
 
+    /** The same signal for another number of contracts. */
+    public StrategySignalEvent withQuantity(int quantity) {
+        return new StrategySignalEvent(signalType, symbol, side, entryPrice, stopPrice, targetPrice, reason,
+                tier, quantity, riskRewardRatio, partialProfitTargets, wasPromoted, candleTime, snapshot, strategy);
+    }
+
     /**
      * Get the risk distance (entry to stop).
      */
