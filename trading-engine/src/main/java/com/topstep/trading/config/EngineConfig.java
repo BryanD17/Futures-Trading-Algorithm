@@ -247,6 +247,7 @@ public final class EngineConfig {
         k.add(secret("topstep.accountId", "TopstepX account id"));
         // V7 (docs/v7/SPEC.md): every feature is OFF by default
         k.add(key("live.enabled", Type.BOOL, "false", "V7: allow LIVE mode (Topstep API, from the owner's own computer)"));
+        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM: the one strategy that may send LIVE orders; any other value stops the start (docs/v7/MOMENTUM.md)"));
         k.add(key("topstep.allowedAccounts", Type.ENUM, "PRACTICE", "V7: PRACTICE = practice accounts only | SIMULATED = also Combine / Express Funded"));
         k.add(key("entry.ladder.enabled", Type.BOOL, "false", "V7: split the entry into up to 3 resting limits across the PD array"));
         k.add(key("entry.ladder.weights", Type.CSV, "3,2,1", "V7: contracts per rung, first-reached price first"));
