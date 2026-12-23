@@ -2429,6 +2429,9 @@ public final class StdvOteRunnerStrategy implements TradingStrategy {
         cctx.pdArrayInOte = p.entry();
         cctx.pdArrayKind = p.pd().kind();
         cctx.pdArrayFarEdge = p.pd().farEdge();
+        cctx.pdArrayLow = p.pd().bottom();
+        cctx.pdArrayHigh = p.pd().top();
+        cctx.detectorAtr = displacementDetector.getLastAtr();
         cctx.sweepExtreme = ct.sweepExtreme();
         cctx.entry = p.entry();
         cctx.stop = p.stop();
@@ -2466,6 +2469,7 @@ public final class StdvOteRunnerStrategy implements TradingStrategy {
                         + " RR(T1)=" + String.format("%.2f", p.rrT1())
                         + " RR=" + String.format("%.2f", p.rrFinal()),
                 TradeTier.TIER_1, size, p.rrFinal(), ladder, false, lastCandleInstant);
+        signal = signal.withSnapshot(SetupSnapshots.of(cctx, signal, p.t1(), spec.tickSize()));
         if (eventBus != null) {
             eventBus.publish(signal);
         }
@@ -2600,6 +2604,7 @@ public final class StdvOteRunnerStrategy implements TradingStrategy {
             com.topstep.trading.event.SignalCandleClock.set(lastCandleInstant);
         }
         boolean emitted;
+        ctx.detectorAtr = displacementDetector.getLastAtr();
         try {
             emitted = core.tryEmit(spec.tickSize(), stopBufferTicks, tier, size);
         } finally {

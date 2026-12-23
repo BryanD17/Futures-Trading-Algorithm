@@ -7,6 +7,10 @@ import com.topstep.trading.strategy.InstrumentCharacteristics;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -73,6 +77,20 @@ public final class GexAdvisor implements SignalAdvisor {
             }
         }
         return Advice.pass(name(), g.netGex() > 0 ? "positive gamma" : "neutral gamma", f);
+    }
+
+    @Override
+    public String dataStatus(Instant now, Collection<String> symbols) {
+        int maxAge = EngineConfig.current().getInt("gex.maxAgeHours", 30);
+        List<String> out = new ArrayList<>();
+        for (String s : symbols) {
+            if (!GexSnapshot.covers(s)) continue;
+            GexSnapshot g = store == null ? null : store.at(s, now);
+            if (g == null) out.add("MISSING " + s + " levels");
+            else if (Duration.between(g.asOf(), now).compareTo(Duration.ofHours(maxAge)) > 0) out.add("MISSING " + s + " levels: too old, from " + g.asOf());
+            else out.add(s + " levels from " + g.asOf());
+        }
+        return String.join(", ", out) + " (" + configuredFile() + ")";
     }
 
     /**

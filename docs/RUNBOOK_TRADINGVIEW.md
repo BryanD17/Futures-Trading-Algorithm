@@ -179,8 +179,8 @@ Write every incident in `docs/v6/INCIDENTS.md` (date, ET/CT, what, which row, wh
 - **Do not use `cycle_accounts`**, the Trade Copier Demo→Live, or two sizing methods on one account (RS §6).
 - **Do not change Pine inputs on a live alert** without re-creating the alert (§6).
 - **Do not rely on Lucid's 16:45 ET (15:45 CT) liquidation.** Reaching it is an incident.
-- **Do not start the Java engine in LIVE**: it refuses with "Topstep removed in V6 — live trading runs on
-  TradingView" and `POST /api/control/start?mode=LIVE` returns 410. It is the lab (§10).
+- **Do not point the Java engine's Lucid follower at an account this alert trades** (`docs/v7/LUCID_FOLLOWER.md`): double
+  size or opposite trades. Its Topstep LIVE mode is a separate path (`docs/v7/START_HERE.md`).
 
 ## 10. The Java lab (what this repo still does for you)
 

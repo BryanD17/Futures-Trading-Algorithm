@@ -77,4 +77,27 @@ class ConnectorFailLoudTest {
         TopstepConnector tc = new TopstepConnector("http://localhost:1", "u", "k", "acct");
         assertThatThrownBy(() -> tc.cancelOrder("")).isInstanceOf(IllegalArgumentException.class);
     }
+
+    /** V7 (H3): an entry filling in parts is reported part by part, each part once. */
+    @Test
+    void partialFillsAreReportedAsIncrements() throws Exception {
+        TopstepConnector tc = new TopstepConnector("http://localhost:1", "u", "k", "acct");
+        java.util.List<String> seen = new java.util.ArrayList<>();
+        AtomicInteger failures = new AtomicInteger(1);
+        TopstepConnector.PendingOrder p = new TopstepConnector.PendingOrder("9", "MNQ", 5, OrderSide.BUY, 20000.0,
+                (id, status, price, qty) -> {
+                    if (failures.getAndDecrement() > 0) throw new IllegalStateException("hiccup");
+                    seen.add(status + " " + qty + " @ " + price);
+                });
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var two = mapper.readTree("{\"fillVolume\":2,\"filledPrice\":20000.0}");
+        tc.reportPartialFill("9", p, two);
+        assertThat(seen).isEmpty();
+        tc.reportPartialFill("9", p, two);
+        tc.reportPartialFill("9", p, two);
+        tc.reportPartialFill("9", p, mapper.readTree("{\"fillVolume\":4,\"filledPrice\":19999.5}"));
+        tc.reportPartialFill("9", p, mapper.readTree("{\"fillVolume\":null}"));
+        assertThat(seen).containsExactly("PARTIALLY_FILLED 2 @ 20000.0", "PARTIALLY_FILLED 2 @ 19999.0");
+        assertThat(p.reportedQty).isEqualTo(4);
+    }
 }

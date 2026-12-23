@@ -1,6 +1,7 @@
 package com.topstep.trading.event;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -13,6 +14,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @DisplayName("EngineTelemetry / GateDecisionEvent (V5 Agent 01)")
 class EngineTelemetryTest {
 
+    /** Before too: the counters are process-wide and other test classes publish decisions. */
+    @BeforeEach
     @AfterEach
     void cleanup() {
         EngineTelemetry.resetForTests();

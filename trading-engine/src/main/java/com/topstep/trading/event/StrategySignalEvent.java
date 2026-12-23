@@ -32,6 +32,8 @@ public class StrategySignalEvent extends BaseEvent {
     // signal. The warmup guard compares this (never the wall-clock creation
     // stamp of BaseEvent). Null only when no candle context was known.
     private final java.time.Instant candleTime;
+    /** V7: zone, targets and features of the setup; null for strategies that do not provide it. */
+    private final com.topstep.trading.advice.SetupSnapshot snapshot;
 
     /**
      * Original constructor for backward compatibility.
@@ -85,7 +87,18 @@ public class StrategySignalEvent extends BaseEvent {
                                TradeTier tier, int quantity, double riskRewardRatio,
                                double[][] partialProfitTargets, boolean wasPromoted,
                                java.time.Instant candleTime) {
+        this(signalType, symbol, side, entryPrice, stopPrice, targetPrice, reason, tier, quantity,
+             riskRewardRatio, partialProfitTargets, wasPromoted, candleTime, null);
+    }
+
+    private StrategySignalEvent(SignalType signalType, String symbol, OrderSide side,
+                                double entryPrice, double stopPrice, double targetPrice, String reason,
+                                TradeTier tier, int quantity, double riskRewardRatio,
+                                double[][] partialProfitTargets, boolean wasPromoted,
+                                java.time.Instant candleTime,
+                                com.topstep.trading.advice.SetupSnapshot snapshot) {
         super(EventType.STRATEGY_SIGNAL);
+        this.snapshot = snapshot;
         this.candleTime = candleTime;
         this.signalType = Objects.requireNonNull(signalType, "signalType cannot be null");
         this.symbol = Objects.requireNonNull(symbol, "symbol cannot be null");
@@ -118,6 +131,15 @@ public class StrategySignalEvent extends BaseEvent {
     public boolean wasPromoted() { return wasPromoted; }
     /** AGENT-05: market time of the producing candle; null when unknown. */
     public java.time.Instant getCandleTime() { return candleTime; }
+
+    /** V7: what the core chain decided, for advisors / ladder / backtest; null when not provided. */
+    public com.topstep.trading.advice.SetupSnapshot getSnapshot() { return snapshot; }
+
+    /** The same signal carrying {@code snapshot} (attach it before publishing). */
+    public StrategySignalEvent withSnapshot(com.topstep.trading.advice.SetupSnapshot snapshot) {
+        return new StrategySignalEvent(signalType, symbol, side, entryPrice, stopPrice, targetPrice, reason,
+                tier, quantity, riskRewardRatio, partialProfitTargets, wasPromoted, candleTime, snapshot);
+    }
 
     /**
      * Get the risk distance (entry to stop).

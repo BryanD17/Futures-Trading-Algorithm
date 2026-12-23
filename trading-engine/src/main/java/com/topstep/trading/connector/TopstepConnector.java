@@ -81,6 +81,7 @@ public class TopstepConnector implements BracketBroker {
     // accountId. Cached after first resolution — it never changes for the
     // lifetime of the connector, and order paths must not re-run discovery.
     private volatile String cachedNumericAccountId;
+    private volatile JsonNode tradedAccount;
     private final Map<String, MarketDataListener> marketDataListeners = new ConcurrentHashMap<>();
     private final Map<String, OrderListener> orderListeners = new ConcurrentHashMap<>();
     private final Map<String, String> symbolToContractId = new ConcurrentHashMap<>();
@@ -164,6 +165,9 @@ public class TopstepConnector implements BracketBroker {
     static class PendingOrder {
         /** AGENT-05: terminal-callback attempts that threw (fill-loss guard). */
         int callbackFailures = 0;
+        /** V7: contracts / notional already reported to the listener (order poller thread only). */
+        int reportedQty = 0;
+        double reportedNotional = 0;
         final String orderId;
         final String symbol;
         final int quantity;
@@ -319,6 +323,12 @@ public class TopstepConnector implements BracketBroker {
                     // Check order status (2 = Filled, 3 = Cancelled)
                     int status = orderNode.has("status") ? orderNode.get("status").asInt() : 0;
 
+                    // V7 (H3): an order that fills in parts is reported part by part, so every part gets its
+                    // stop now and not when the whole order is done (which may be never: 3 = cancelled).
+                    if (status == 1 || status == 3) {
+                        reportPartialFill(orderId, pending, orderNode);
+                    }
+
                     if (status == 2) { // Filled
                         double fillPrice = orderNode.has("filledPrice")
                             ? orderNode.get("filledPrice").asDouble()
@@ -353,7 +363,11 @@ public class TopstepConnector implements BracketBroker {
                         // the callback is retried on the next poll(s); only
                         // after FILL_CALLBACK_ATTEMPTS failures is it dropped,
                         // at ERROR with a counter.
-                        if (deliverTerminalUpdate(orderId, pending, OrderStatus.FILLED, fillPrice, fillQty)) {
+                        // V7: only what earlier partial reports did not cover.
+                        int newQty = Math.max(0, fillQty - pending.reportedQty);
+                        double newPrice = newQty == 0 ? fillPrice
+                            : incrementPrice(pending, fillPrice, fillQty, newQty);
+                        if (deliverTerminalUpdate(orderId, pending, OrderStatus.FILLED, newPrice, newQty)) {
                             pendingOrders.remove(orderId);
                             orderListeners.remove(orderId);
                         }
@@ -394,6 +408,35 @@ public class TopstepConnector implements BracketBroker {
             // AGENT-05: swallowed on the signal->order path (DIAGNOSIS_V5 §5) — log ERROR + EngineTelemetry.error(site, e) counter
             logger.error("Error in pollOrderStatuses: {}", e.getMessage());
         }
+    }
+
+    /**
+     * V7: tell the listener about contracts filled since the last report as PARTIALLY_FILLED (quantity =
+     * the increase). A listener that throws gets the same increase again on the next poll.
+     */
+    void reportPartialFill(String orderId, PendingOrder pending, JsonNode orderNode) {
+        int filled = Math.min(pending.quantity, orderNode.path("fillVolume").asInt(orderNode.path("filledSize").asInt(0)));
+        int increase = filled - pending.reportedQty;
+        if (increase <= 0 || pending.listener == null) return;
+        double average = orderNode.path("filledPrice").asDouble(orderNode.path("fillPrice")
+                .asDouble(orderNode.path("avgFillPrice").asDouble(pending.limitPrice)));
+        if (!(average > 0)) average = pending.limitPrice;
+        double price = incrementPrice(pending, average, filled, increase);
+        logger.info("Order {} PARTIALLY FILLED: +{} ({}/{}) @ {}", orderId, increase, filled, pending.quantity, price);
+        try {
+            pending.listener.onOrderUpdate(orderId, OrderStatus.PARTIALLY_FILLED, price, increase);
+        } catch (RuntimeException e) {
+            fillListenerFailures.incrementAndGet();
+            com.topstep.trading.event.EngineTelemetry.error("TopstepConnector.partialFillListener", e);
+            return;
+        }
+        pending.reportedNotional += price * increase;
+        pending.reportedQty = filled;
+    }
+
+    /** The broker gives the average over the whole order; this is the average of the new part only. */
+    private static double incrementPrice(PendingOrder p, double average, int filled, int increase) {
+        return p.reportedQty == 0 ? average : (average * filled - p.reportedNotional) / increase;
     }
 
     /**
@@ -487,6 +530,37 @@ public class TopstepConnector implements BracketBroker {
             authToken = token;
             logger.info("Authentication successful");
         }
+    }
+
+    /**
+     * V7: the trade stream for the order-flow advisor; a no-op while {@code advisor.orderflow.mode} is OFF. Receives
+     * only. It reads the contract ids bound for market data and never binds one itself, so it cannot influence orders.
+     */
+    public AutoCloseable startOrderFlow(java.util.Collection<String> symbols) {
+        Map<String, java.util.concurrent.Callable<String>> contracts = new HashMap<>();
+        for (String s : symbols) contracts.put(s, () -> symbolToContractId.get(s));
+        return com.topstep.trading.orderflow.MarketHubStream.startIfEnabled(marketHubUrl(apiUrl), () -> authToken, () -> {
+            authenticate();
+            return authToken;
+        }, contracts);
+    }
+
+    /** https://api.topstepx.com/api to https://rtc.topstepx.com/hubs/market; any other host serves both itself.
+     *  Source: https://gateway.docs.projectx.com/docs/getting-started/connection-urls */
+    static String marketHubUrl(String apiUrl) {
+        java.net.URI u = java.net.URI.create(apiUrl);
+        return u.getScheme() + "://" + u.getRawAuthority().replaceFirst("^api\\.", "rtc.") + "/hubs/market";
+    }
+
+    /** V7 boot summary: the matched account with most of its name hidden, and what the API says about it. */
+    public String describeAccount() {
+        JsonNode a = tradedAccount;
+        if (a == null) return "not resolved";
+        String name = a.path("name").asText("");
+        String masked = name.length() <= 8 ? name.substring(0, Math.min(4, name.length())) + "****"
+            : name.substring(0, 4) + "****" + name.substring(name.length() - 3);
+        return masked + ", practice account: " + (TopstepAccountGuard.isPractice(a) ? "YES" : "NO")
+            + ", simulated=" + a.path("simulated").asText("unknown");
     }
 
     /**
@@ -2049,6 +2123,7 @@ public class TopstepConnector implements BracketBroker {
                 TopstepAccountGuard.require(account);
 
                 cachedNumericAccountId = accId;
+                tradedAccount = account;
                 logger.info("Resolved trading account: {} (id={}, {})", accName, accId,
                     TopstepAccountGuard.describePolicy());
                 return account;

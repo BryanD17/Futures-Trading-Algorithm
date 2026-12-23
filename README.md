@@ -1,24 +1,39 @@
-# Futures Trading Algorithm — LucidICT V6 (TradingView → CrossTrade → Lucid/Tradovate)
+# Futures Trading Algorithm (LucidICT)
 
-An ICT/SMC futures strategy, proven on a real MNQ tape by the Java engine in this repo, now **executed by a
-Pine Script v6 strategy on TradingView** and routed to **Lucid Trading** accounts on Tradovate through a
-webhook relay (CrossTrade) with broker-side brackets. The Java engine is the **research lab and parity
-oracle**; it no longer trades.
+An ICT/SMC futures strategy with two separate ways to trade it. No profit is proven; use a practice account.
 
-> **V7 (2026-12-22): the Topstep API path is back**, off by default and limited to a practice account:
-> `docs/v7/TOPSTEP_SETUP.md`. The V6 text below about its removal is superseded.
->
-> **V6 (2026-11-05).** Topstep access was permanently revoked on 2026-11-05; the TopstepX/ProjectX live path
-> was removed (LIVE mode fails loud, `POST /api/control/start?mode=LIVE` → 410). Everything below that
-> mentions Topstep is **historical** and kept for context. Start here:
-> - **Owner runbook (go live without asking Claude):** `docs/RUNBOOK_TRADINGVIEW.md`
-> - **Venue rules with sources:** `docs/LUCID_RULES.md`, `docs/PLATFORM_FACTS.md`
-> - **Relay payloads + failure lifecycle:** `docs/v6/RELAY_SETUP.md` · **drills:** `docs/v6/DRILL_SCRIPT.md`
-> - **Port map + parity oracle:** `docs/v6/PORT_MAP.md`, `docs/v6/GOLDEN_SIGNALS.md`, `PARITY_REPORT.md`
-> - **The master prompt that built it (ledger, owner actions):** `TRADINGVIEW_MIGRATION_MASTER_PROMPT_V6.txt`
+## V7: start here
+
+**[docs/v7/START_HERE.md](docs/v7/START_HERE.md)** is the guide for the owner: set-up, daily routine, stop, known limits.
+
+| Path | What trades | Status |
+|---|---|---|
+| **Topstep** | the Java engine, on the owner's own computer, through the TopstepX API | off by default (`live.enabled=false`); accepts only a practice account unless changed |
+| **TradingView** | the Pine script `pine/dist/LucidICT_v7.pine`, sent through CrossTrade to Lucid accounts | stands alone: `docs/RUNBOOK_TRADINGVIEW.md` |
+
+What V7 adds to the Java engine, everything off by default:
+
+- **Entry ladder**: up to three limits across the entry zone, each filled contract with its own stop.
+- **Advisors**: news, daily trend, order flow, gamma. They can skip or shrink a trade or bring its target closer, never enlarge it.
+- **Lucid follower**: copies confirmed Topstep fills to Lucid accounts; dry run first (`docs/v7/LUCID_FOLLOWER.md`).
+- **Multi-year backtest** of the same strategy code (`docs/v7/BACKTEST.md`).
+
+`config/profiles/practice.properties` switches it on for a practice account. The rules all of it was built to: `docs/v7/SPEC.md`.
+
+## V6 and older
+
+The text below was written for V6, when the Topstep path had been removed. It still describes the TradingView path and the
+Java research tools. Where it calls Topstep historical, V7 above applies.
+
+- **TradingView runbook:** `docs/RUNBOOK_TRADINGVIEW.md`
+- **Venue rules with sources:** `docs/LUCID_RULES.md`, `docs/PLATFORM_FACTS.md`
+- **Relay payloads + failure lifecycle:** `docs/v6/RELAY_SETUP.md` · **drills:** `docs/v6/DRILL_SCRIPT.md`
+- **Port map + parity oracle:** `docs/v6/PORT_MAP.md`, `docs/v6/GOLDEN_SIGNALS.md`, `PARITY_REPORT.md`
+- **The V6 master prompt:** `TRADINGVIEW_MIGRATION_MASTER_PROMPT_V6.txt`
 
 ## Table of Contents
 
+- [V7: start here](#v7-start-here)
 - [V6 Architecture](#v6-architecture)
 - [Overview (historical: Topstep era)](#overview)
 - [Architecture (historical: Java live engine)](#architecture)
@@ -52,10 +67,10 @@ oracle**; it no longer trades.
                                        ▼
                      Tradovate — Lucid LucidFlex accounts (eval → funded)
 
-        Java (this repo, local, NOT in the live path):
+        Java (this repo, local, not part of the TradingView path):
           backtest · Monte Carlo · optimisation · GoldenSignalExport (parity/java_signals.csv)
           · tools/pine_parity.py + tools/run_parity.sh (Pine vs Java on the same bars)
-          · dashboard = "Research mode — live trading on TradingView"
+          · Topstep LIVE since V7: docs/v7/START_HERE.md
 ```
 
 | piece | where | owner doc |
@@ -70,12 +85,12 @@ oracle**; it no longer trades.
 Sacred invariants (master prompt Section 2): one strategy instance, one traded root, one alert → **no
 opposing exposure across instruments or accounts**; every entry carries a **broker-side stop at submission**;
 no entries ≥ 16:30 ET (15:30 CT), flat at 16:40 ET (15:40 CT); size ≤ plan caps; no HFT / microscalp
-signature; account-agnostic core; no repaint; no secrets in git; no Topstep orders.
+signature; account-agnostic core; no repaint; no secrets in git.
 
 ## Overview
 
-> **Historical (Topstep era, V1–V5).** The Java engine below traded Topstep via TopstepX/ProjectX. In V6 it
-> is the research lab; the strategy logic it proved is what `pine/` ports.
+> **Written for V1–V5.** The Java engine trades Topstep through TopstepX again since V7
+> (`docs/v7/START_HERE.md`); the strategy logic below is also what `pine/` ports.
 
 This trading algorithm implements ICT/Smart Money Concepts (SMC) with strict risk management to trade futures contracts while adhering to Topstep's rules:
 
@@ -93,9 +108,8 @@ This trading algorithm implements ICT/Smart Money Concepts (SMC) with strict ris
 
 ## Architecture
 
-> **Historical (Java live engine).** This is the V1–V5 picture. In V6 the connector layer's live path is
-> gone (V7 restored `TopstepConn.`, see `docs/v7/TOPSTEP_SETUP.md`; `MockConnector` remains for SIM /
-> backtests) and the dashboard is a research viewer. The live path is the [V6 Architecture](#v6-architecture).
+> The Java engine. `TopstepConn.` is the live path to Topstep (`docs/v7/TOPSTEP_SETUP.md`), `MockConnector` serves
+> SIM. The TradingView path is the [V6 Architecture](#v6-architecture).
 
 The system follows an event-driven architecture with clear separation of concerns:
 
@@ -153,7 +167,7 @@ The system follows an event-driven architecture with clear separation of concern
 
 ### Key Components
 
-1. **Market Data & Connectivity**: Receives and normalizes market data (V6: tape replay / Mock only; Topstep feed removed)
+1. **Market Data & Connectivity**: Receives and normalizes market data (LIVE: TopstepX; SIM: tape replay / Mock)
 2. **Strategy Engine**: Implements ICT/SMC trading logic and generates signals (V6: the parity oracle for `pine/`)
 3. **Risk Engine**: Enforces the prop-firm rules and risk limits before every trade (V6: Lucid profiles from `config/lucid_profiles.yaml`, EOD-trailing MLL + lock)
 4. **Execution Engine**: Manages order lifecycle and position tracking
@@ -285,9 +299,8 @@ Futures-Trading-Algorithm/
 
 ### Running Locally
 
-> **V6: the Java engine is the lab.** `BACKTEST` and `SIM` modes work as before (defaults now use the
-> `LUCID_FLEX_50K_EVAL` profile); `LIVE` refuses to start ("Topstep removed in V6 — live trading runs on
-> TradingView (see RUNBOOK_TRADINGVIEW.md)"). Live trading is configured in `docs/RUNBOOK_TRADINGVIEW.md`.
+> `BACKTEST` and `SIM` use the `LUCID_FLEX_50K_EVAL` profile by default. `LIVE` trades a Topstep account and refuses to
+> start without `live.enabled=true`: `docs/v7/START_HERE.md`. The TradingView path: `docs/RUNBOOK_TRADINGVIEW.md`.
 > The parity oracle: `./gradlew :trading-engine:test --tests '*GoldenSignalExport*'` → `parity/java_signals.csv`;
 > compare with a TradingView export via `tools/run_parity.sh`.
 
@@ -343,7 +356,7 @@ cd api-backend
 
 ## Building the Pine file
 
-V6 runs the strategy on TradingView. The Pine source is modular (`pine/src/NN_name.pine`, concatenated
+The TradingView path runs a Pine script. The Pine source is modular (`pine/src/NN_name.pine`, concatenated
 in numeric order because Pine has no `#include`); the owner pastes ONE generated file,
 `pine/dist/LucidICT_v7.pine`. Never edit `pine/dist/` by hand (master prompt R8).
 
@@ -468,7 +481,7 @@ and rewrites `PARITY_REPORT.md` with the pre-filled expected classifications (`d
 - Two open questions to Lucid support (OA-4 hedging wording, OA-7 daily-loss-limit amount) are printed verbatim
   in `docs/LUCID_RULES.md`
 
-### Topstep Rules Compliance (historical, V1–V5)
+### Topstep rules (`docs/v7/TOPSTEP_SETUP.md`)
 ✅ All trading originates from local device
 ✅ Daily loss limits enforced
 ✅ Trailing drawdown monitored
@@ -503,11 +516,12 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 **Prop-firm Compliance**: Ensure you read and understand all Lucid Trading rules and terms of service (and those of
 TradingView, CrossTrade and Tradovate). This software is designed to help comply with those rules, but YOU are
-responsible for ensuring compliance with all applicable rules and regulations. (Topstep wording: historical.)
+responsible for ensuring compliance with all applicable rules and regulations. The same goes for Topstep's rules.
 
 ---
 
-**Status**: V6 — Agents 00–05 merged (Pine port, relay adapter, Java lab); Agents 06–08 waiting on owner
+**Status**: V7 — Topstep path, ladder, advisors and follower built and tested against a fake broker only; not yet run
+on a real practice account. V6 — Agents 00–05 merged (Pine port, relay adapter, Java lab); Agents 06–08 waiting on owner
 TradingView/relay actions (compile, Strategy Tester export, drills). See the ledger in
 `TRADINGVIEW_MIGRATION_MASTER_PROMPT_V6.txt` Section 1 and the owner action list in its Appendix D.
 

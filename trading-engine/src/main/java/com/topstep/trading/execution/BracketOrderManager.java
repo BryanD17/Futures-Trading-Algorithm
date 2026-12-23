@@ -82,6 +82,8 @@ public class BracketOrderManager {
         public final int quantity;          // contracts to close at this level
         public String orderId;              // assigned after submission
         public boolean filled = false;
+        /** Contracts of this order that filled before it was done. */
+        volatile int partial;
 
         public TakeProfitLevel(double rMultiple, double percentage, double price, int quantity) {
             this.rMultiple = rMultiple;
@@ -97,8 +99,10 @@ public class BracketOrderManager {
     public static class BracketOrder {
         public final String symbol;
         public final String entryOrderId;
-        public final double entryPrice;
-        public final int totalQuantity;
+        /** Fill price; the volume-weighted average once a ladder scaled in. */
+        public volatile double entryPrice;
+        /** Contracts entered; grows with every ladder fill, never shrinks. */
+        public volatile int totalQuantity;
         public final OrderSide entrySide;
         public final TradeTier tier;
 
@@ -125,6 +129,42 @@ public class BracketOrderManager {
          * when the broker goes flat.
          */
         public volatile boolean observeOnly = false;
+
+        // ── V7 entry ladder ──
+        /** The shared stop / target plan; null for a bracket that was not opened by a ladder. */
+        volatile com.topstep.trading.entry.LadderPlan ladder;
+        /**
+         * One stop order per ladder fill, all at the shared stop price, each of exactly the quantity it
+         * protects. So a new fill is covered by ONE order and the stops never add up to more than the
+         * position (a full-size replacement would, for the time both are working). Empty = the bracket
+         * has a single stop, {@link #stopOrderId}. While not empty, {@code stopOrderId} is the first
+         * leg and {@code stopQuantity} the sum. Guarded by this bracket's monitor.
+         */
+        final List<StopLeg> stopLegs = new ArrayList<>();
+        /** Contracts that left outside a completed target while the position stayed open. */
+        volatile int partialExitQuantity;
+        public int getPartialExitQuantity() { return partialExitQuantity; }
+        /** The single stop is filling in parts: the broker lists its original size. */
+        volatile boolean stopFillingInParts;
+        /** A stop was working at some time (so the position may have closed). */
+        volatile boolean stopWorked;
+        /** Adopted after a restart, but with orders this engine had placed. */
+        volatile boolean ownOrders;
+        /** Clock ms the order closing a reversed position was sent; 0 = never. */
+        volatile long reversalSentAt;
+        /** Clock ms of the last ladder fill: the broker's position view may lag behind it. */
+        volatile long scaledInAt;
+
+        /** Clock ms since when the broker refuses a stop the position seems to need; 0 = protected. */
+        volatile long refusedSince;
+        /** The position started to shrink or its stop to move. */
+        volatile boolean closing;
+
+        /** Once anything left the position (or the stop moved) no further entry may join it. */
+        boolean exitsBegan() {
+            return closing || canceled || stopFilled || movedToBreakeven || partialExitQuantity > 0
+                    || getTotalFilledTpQuantity() > 0;
+        }
 
         // Multi-level take profits
         public List<TakeProfitLevel> takeProfitLevels = new ArrayList<>();
@@ -161,6 +201,12 @@ public class BracketOrderManager {
             this.tier = tier != null ? tier : TradeTier.TIER_1;
         }
 
+        /** The price at which the first contracts are meant to leave. */
+        public double firstTarget() {
+            if (ladder != null) return ladder.t1();
+            return takeProfitLevels.isEmpty() ? takeProfitPrice : takeProfitLevels.get(0).price;
+        }
+
         public boolean isLong() {
             return entrySide == OrderSide.BUY;
         }
@@ -172,9 +218,7 @@ public class BracketOrderManager {
         public int getTotalFilledTpQuantity() {
             int filled = 0;
             for (TakeProfitLevel tp : takeProfitLevels) {
-                if (tp.filled) {
-                    filled += tp.quantity;
-                }
+                filled += tp.filled ? tp.quantity : tp.partial;
             }
             return filled;
         }
@@ -187,6 +231,15 @@ public class BracketOrderManager {
             }
             return false;
         }
+    }
+
+    /** One of several stops at the same price (ladder brackets). */
+    static final class StopLeg {
+        int quantity;            // still working; shrinks when the stop fills in parts
+        String orderId;
+        boolean filled;
+
+        StopLeg(int quantity) { this.quantity = quantity; }
     }
 
     /**
@@ -203,6 +256,34 @@ public class BracketOrderManager {
         void onPartialTakeProfitFilled(BracketOrder bracket, TakeProfitLevel level, double fillPrice);
         void onBracketCanceled(BracketOrder bracket, String reason);
         void onStopMovedToBreakeven(BracketOrder bracket, double newStopPrice);
+
+        /**
+         * V7: {@code quantity} more contracts are in at {@code price} and their stop is working. Called
+         * with the bracket already updated ({@code entryPrice} = average); add them to the Position.
+         *
+         * @param first true when these contracts opened the position
+         */
+        default void onScaledIn(BracketOrder bracket, int quantity, double price, boolean first) {
+            // Default no-op
+        }
+
+        /** V7: one of several equal-priced stops filled; the rest of the position is still open. */
+        default void onStopLegFilled(BracketOrder bracket, int quantity, double price) {
+            // Default no-op
+        }
+
+        /**
+         * V7: exit contracts that filled after the position was already closed. Book them against the
+         * bracket's entry price; {@link #onReversalClosed} books the other half.
+         */
+        default void onLateExitFilled(BracketOrder bracket, int quantity, double price) {
+            // Default no-op
+        }
+
+        /** V7: the position oversold by the bracket's own exits was closed at {@code price}. */
+        default void onReversalClosed(BracketOrder bracket, int quantity, double price) {
+            // Default no-op
+        }
 
         /**
          * AGENT-05.11: a broker position the engine did not track was adopted
@@ -309,6 +390,466 @@ public class BracketOrderManager {
 
     /** Extra working stops cancelled by the one-stop invariant. */
     public long getExtraStopsCancelledCount() { return extraStopsCancelled.get(); }
+
+    // ── V7: entry ladder ──
+    /** (symbol, reason): cancel whatever still rests of the entry; a position started to close. */
+    private volatile java.util.function.BiConsumer<String, String> restingEntryCanceller;
+
+    /**
+     * Called BEFORE any exit is processed. It runs under the bracket's monitor, so it must not wait
+     * for a lock that is held while calling {@link #scaleIn}.
+     */
+    void setRestingEntryCanceller(java.util.function.BiConsumer<String, String> canceller) {
+        this.restingEntryCanceller = canceller;
+    }
+
+    /** True while a ladder on (symbol, side) rests or fills; set together with the canceller. */
+    private volatile java.util.function.BiPredicate<String, OrderSide> entryWorking;
+    /** Closed brackets whose exits may have oversold -> when (clock ms) to look again. */
+    private final Map<BracketOrder, Long> reversalChecks = new ConcurrentHashMap<>();
+    private volatile OrderStore orderStore;
+    /** Exit ids placed by this process -> clock ms; the broker's views may lag behind them. */
+    private final Map<String, Long> exitPlacedAt = new ConcurrentHashMap<>();
+    /** An exit this process placed is not judged a leftover before this age. */
+    private static final long LEFTOVER_MIN_AGE_MS = 60_000;
+
+    void setEntryWorking(java.util.function.BiPredicate<String, OrderSide> p) { this.entryWorking = p; }
+
+    /** Remember placed stops / targets across a crash. */
+    public void setOrderStore(OrderStore store) { this.orderStore = store; }
+
+    private void rememberExit(String id) {
+        OrderStore st = this.orderStore;
+        if (st == null || id == null) return;
+        exitPlacedAt.put(id, clock.getAsLong());
+        st.addExit(id);
+    }
+
+    /**
+     * Exits this engine placed that still rest although the broker is flat and nothing of the engine is on
+     * the symbol: left by a crash. They would OPEN a position when touched. Orders of the owner are never
+     * touched, because only ids from the store count.
+     */
+    private void cancelLeftoverExits(BrokerSnapshot snap) {
+        OrderStore st = this.orderStore;
+        if (st == null) return;
+        long now = clock.getAsLong();
+        java.util.Set<String> open = new java.util.HashSet<>();
+        for (BrokerOrder o : snap.openOrders) {
+            open.add(o.orderId);
+            Long placed = exitPlacedAt.get(o.orderId);
+            java.util.function.BiPredicate<String, OrderSide> working = this.entryWorking;
+            if (!st.isExit(o.orderId) || snap.position(o.symbol) != null || activeBrackets.containsKey(o.symbol)
+                    || (placed != null && now - placed < LEFTOVER_MIN_AGE_MS)
+                    || (working != null && (working.test(o.symbol, OrderSide.BUY) || working.test(o.symbol, OrderSide.SELL)))) continue;
+            System.err.println("[BRACKET] leftover exit " + o + " with no position on " + o.symbol + " — cancelling");
+            if (cancelWithRetry(o.orderId, "left over: no position") != CancelResult.FAILED) open.remove(o.orderId);
+        }
+        exitPlacedAt.entrySet().removeIf(e -> !open.contains(e.getKey()) && now - e.getValue() >= LEFTOVER_MIN_AGE_MS);
+        st.keepExits(id -> open.contains(id) || exitPlacedAt.containsKey(id));
+    }
+
+    private void exitBegins(BracketOrder bracket, String reason) {
+        bracket.closing = true;
+        java.util.function.BiConsumer<String, String> c = this.restingEntryCanceller;
+        if (c == null || bracket.ladder == null) return;
+        try {
+            c.accept(bracket.symbol, reason);
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("BracketOrderManager.cancelRestingEntry", e);
+        }
+    }
+
+    /**
+     * Add freshly filled ladder contracts to the symbol's bracket, creating it for the first fill.
+     * The stop for the new contracts is placed before anything else.
+     *
+     * @return the bracket; null when the contracts could NOT join: no stop could be placed for them, or the position
+     *         they belong to is already closing. The caller must close them.
+     */
+    BracketOrder scaleIn(String symbol, String entryOrderId, int quantity, double fillPrice, TradeTier tier,
+                    com.topstep.trading.entry.LadderPlan plan, boolean first) {
+        BracketOrder existing = activeBrackets.get(symbol);
+        String adoptedStop = null;
+        if (first) {
+            if (existing != null && existing.observeOnly) return null;
+            adoptedStop = supersedeAdopted(symbol);
+            if ("".equals(adoptedStop)) return null;
+            existing = new BracketOrder(symbol, entryOrderId, fillPrice, 0, plan.side(), tier);
+            existing.ladder = plan;
+            existing.stopPrice = plan.stop();
+            existing.originalStopPrice = plan.stop();
+            existing.targetStopPrice = plan.stop();
+            existing.takeProfitPrice = plan.finalTarget();
+            existing.takeProfitLevels = new java.util.concurrent.CopyOnWriteArrayList<>();
+        } else if (existing == null || existing.ladder == null) {
+            return null;
+        }
+        BracketOrder bracket = existing;
+        synchronized (bracket) {
+            if (bracket.exitsBegan()) return null;
+            int total = bracket.totalQuantity + quantity;
+            // A broker view taken after the previous fill may already have covered this one.
+            int uncovered = total - legQuantity(bracket);
+            if (uncovered > 0 && !addStopLeg(bracket, uncovered, "entry fill")) return null;
+            bracket.entryPrice = (bracket.entryPrice * bracket.totalQuantity + fillPrice * quantity) / total;
+            bracket.totalQuantity = total;
+            bracket.remainingQuantity = total;
+            bracket.scaledInAt = clock.getAsLong();
+            if (first) activeBrackets.put(symbol, bracket);
+            if (listener != null) listener.onScaledIn(bracket, quantity, fillPrice, first);
+            cancelSupersededAdoptedStop(adoptedStop);
+            growTargets(bracket, plan);
+            // One contract has no partial to trigger breakeven: use price at T1, as the single-lot runner does.
+            boolean runner = total == 1 && !plan.singleTarget();
+            bracket.isSingleContractRunner = runner;
+            bracket.breakevenTriggerPrice = runner ? plan.t1() : 0.0;
+            System.out.println("[BRACKET] LADDER " + symbol + (plan.isLong() ? " LONG " : " SHORT ") + total + " @ avg "
+                    + bracket.entryPrice + " after a fill of " + quantity + " @ " + fillPrice + ", stop " + bracket.stopPrice);
+            verifyAtBroker(bracket, "ladder fill");
+        }
+        return bracket;
+    }
+
+    /**
+     * A late entry fill of the ladder behind {@code own} was closed outside the bracket: make the broker's
+     * stops match again. Exits filled in the same unreported batch may have sold those contracts already,
+     * so also look for a reversed position, now and once more when the broker's view has caught up.
+     */
+    void afterLateFillClosed(BracketOrder own) {
+        String why = "late ladder fill closed";
+        reversalChecks.put(own, clock.getAsLong() + STOP_ACK_GRACE_MS);
+        BracketOrder current = activeBrackets.get(own.symbol);
+        if (current != null) verifyAtBroker(current, why);
+        else sweepSymbolOrders(own, why);
+    }
+
+    /** Stands for a ladder none of whose fills ever joined a bracket. */
+    static BracketOrder closedBracket(String symbol, com.topstep.trading.entry.LadderPlan plan, double entry, TradeTier tier) {
+        BracketOrder b = new BracketOrder(symbol, "LATE", entry, plan.quantity(), plan.side(), tier);
+        b.ladder = plan;
+        b.canceled = true;
+        return b;
+    }
+
+    /**
+     * The broker shows contracts without a stop and refuses one. With a ladder that nearly always means
+     * price is through the stop and the callback of the stop (or of a rung, which its manager closes) is
+     * still on its way; closing the same contracts here as well would reverse the position. So flatten
+     * only when it is still so after the grace time ({@link #recheckRefusedStops}).
+     */
+    private boolean stillRefusedAfterGrace(BracketOrder bracket, String context) {
+        long now = clock.getAsLong();
+        if (bracket.refusedSince == 0) bracket.refusedSince = now;
+        if (now - bracket.refusedSince >= STOP_ACK_GRACE_MS) return true;
+        publishBracketEvent(bracket.symbol, "BRACKET: stop refused, waiting for fill callbacks (" + context + ")",
+                bracket.remainingQuantity, bracket.stopPrice);
+        return false;
+    }
+
+    /** Called every few seconds by the ladder manager. */
+    void recheckRefusedStops() {
+        for (BracketOrder b : activeBrackets.values()) {
+            if (b.refusedSince > 0 && clock.getAsLong() - b.refusedSince >= STOP_ACK_GRACE_MS) {
+                verifyAtBroker(b, "re-check after a refused stop");
+            }
+        }
+    }
+
+    /** Target orders only ever get added: resizing would mean a cancel that can race its own fill. */
+    private void growTargets(BracketOrder bracket, com.topstep.trading.entry.LadderPlan plan) {
+        int t1 = plan.t1Quantity(bracket.totalQuantity);
+        growTarget(bracket, plan, plan.t1(), t1);
+        growTarget(bracket, plan, plan.finalTarget(), bracket.totalQuantity - t1);
+    }
+
+    private void growTarget(BracketOrder bracket, com.topstep.trading.entry.LadderPlan plan, double price, int wanted) {
+        for (TakeProfitLevel tp : bracket.takeProfitLevels) {
+            if (tp.price == price) wanted -= tp.quantity;
+        }
+        if (wanted <= 0) return;
+        double r = Math.abs(price - bracket.entryPrice) / Math.abs(bracket.entryPrice - bracket.originalStopPrice);
+        TakeProfitLevel level = new TakeProfitLevel(Math.round(r * 100) / 100.0,
+                (double) wanted / plan.quantity(), price, wanted);
+        for (int attempt = 1; attempt <= PROTECTIVE_RETRIES; attempt++) {
+            if (attempt > 1) backoff(attempt - 1);
+            try {
+                level.orderId = connector.submitTakeProfitOrder(bracket.symbol, bracket.getExitSide(), wanted, price,
+                        (id, status, px, qty) -> handlePartialTakeProfitUpdate(bracket, level, status, px, qty,
+                                ContractSpecs.tickSize(bracket.symbol)));
+                rememberExit(level.orderId);
+                orderIdToBracket.put(level.orderId, bracket);
+                tpOrderIdToLevel.put(level.orderId, level);
+                bracket.takeProfitLevels.add(level);
+                return;
+            } catch (Exception e) {
+                protectiveFailures.incrementAndGet();
+                System.err.println("[BRACKET] ERROR ladder target " + wanted + " @ " + price + " for " + bracket.symbol
+                        + " attempt " + attempt + " rejected: " + e.getMessage());
+            }
+        }
+        publishBracketEvent(bracket.symbol, "BRACKET: ladder target could not be placed — the stop protects the position",
+                wanted, price);
+    }
+
+    private static int legQuantity(BracketOrder bracket) {
+        int sum = 0;
+        for (StopLeg leg : bracket.stopLegs) sum += leg.quantity;
+        return sum;
+    }
+
+    /** Keep the single-stop view (dashboard, tracking removal) in step with the legs. */
+    private static void mirrorLegs(BracketOrder bracket) {
+        bracket.stopOrderId = bracket.stopLegs.isEmpty() ? null : bracket.stopLegs.get(0).orderId;
+        bracket.stopQuantity = legQuantity(bracket);
+    }
+
+    private boolean addStopLeg(BracketOrder bracket, int quantity, String why) {
+        StopLeg leg = new StopLeg(quantity);
+        leg.orderId = submitStopWithRetry(bracket, quantity, bracket.stopPrice,
+                (id, status, price, qty) -> handleStopLegUpdate(bracket, leg, status, price, qty));
+        if (leg.orderId == null) return false;
+        trackLeg(bracket, leg);
+        System.out.println("[BRACKET] Stop " + leg.orderId + " acknowledged: " + bracket.getExitSide() + " STOP "
+                + quantity + " @ " + bracket.stopPrice + " (" + why + "); " + bracket.stopQuantity + " protected");
+        return true;
+    }
+
+    private void trackLeg(BracketOrder bracket, StopLeg leg) {
+        bracket.stopLegs.add(leg);
+        orderIdToBracket.put(leg.orderId, bracket);
+        stopAckedAt.putIfAbsent(leg.orderId, clock.getAsLong());
+        bracket.stopWorked = true;
+        bracket.refusedSince = 0;
+        mirrorLegs(bracket);
+    }
+
+    private void dropLeg(BracketOrder bracket, StopLeg leg) {
+        orderIdToBracket.remove(leg.orderId);
+        stopAckedAt.remove(leg.orderId);
+        // Not a leg any more (a breakeven stop took over while this one filled): keep that stop's id.
+        if (bracket.stopLegs.remove(leg)) mirrorLegs(bracket);
+    }
+
+    /**
+     * Cancel every stop leg. Returns the contracts whose leg was no longer open: those already filled
+     * (the callback is on its way), so they must not be closed a second time.
+     */
+    private int cancelLegs(BracketOrder bracket, String reason) {
+        int gone = 0;
+        for (StopLeg leg : new ArrayList<>(bracket.stopLegs)) {
+            if (cancelWithRetry(leg.orderId, reason) == CancelResult.NOT_WORKING) gone += leg.quantity;
+            dropLeg(bracket, leg);
+        }
+        return gone;
+    }
+
+    private void handleStopLegUpdate(BracketOrder bracket, StopLeg leg, OrderStatus status, Double fillPrice, Integer qty) {
+        boolean done = status == OrderStatus.FILLED;
+        if (!done && status != OrderStatus.PARTIALLY_FILLED) return;
+        synchronized (bracket) {
+            if (leg.filled) return;
+            int n = done ? leg.quantity : Math.min(leg.quantity, qty == null ? 0 : qty);
+            if (n <= 0) return;
+            double price = fillPrice != null ? fillPrice : bracket.stopPrice;
+            leg.filled = done;
+            if (isClosed(bracket)) {
+                leg.quantity -= n;
+                lateExit(bracket, n, price);
+                return;
+            }
+            exitBegins(bracket, "stop hit");
+            int open = resolveProtectedQuantity(bracket);
+            if (done) dropLeg(bracket, leg);
+            else { leg.quantity -= n; mirrorLegs(bracket); }
+            if (n >= open) {
+                bracket.remainingQuantity = open;
+                cancelLegs(bracket, "position closed by its stop");
+                if (bracket.stopOrderId != null) cancelAtBroker(bracket.stopOrderId, "position closed by its stop");
+                stopClosedPosition(bracket, n, open, fillPrice);
+                return;
+            }
+            stopClosedPart(bracket, n, open, price);
+            verifyAtBroker(bracket, "stop leg fill");
+        }
+    }
+
+    /** A stop took {@code n} of {@code open} contracts out; the rest is still open. */
+    private void stopClosedPart(BracketOrder bracket, int n, int open, double price) {
+        bracket.partialExitQuantity += n;
+        bracket.remainingQuantity = open - n;
+        // The targets now add up to more than what is left: a later touch would reverse the position.
+        for (TakeProfitLevel tp : bracket.takeProfitLevels) {
+            if (tp.orderId != null && !tp.filled) cancelAtBroker(tp.orderId, "stop hit (OCO)");
+        }
+        if (bracket.takeProfitOrderId != null) cancelAtBroker(bracket.takeProfitOrderId, "stop hit (OCO)");
+        if (listener != null) listener.onStopLegFilled(bracket, n, price);
+    }
+
+    // ── exits that overtake each other ──
+
+    private static boolean isClosed(BracketOrder b) {
+        return b.canceled || b.stopFilled || b.takeProfitFilled || b.allTakesProfitFilled;
+    }
+
+    /**
+     * Contracts sold after the position was already closed: two exits filled before the first was reported.
+     * Book them like any exit; the matching buy-back is booked when {@link #closeIfReversed} fills.
+     */
+    private void lateExit(BracketOrder bracket, int quantity, double price) {
+        if (quantity <= 0) return;
+        System.err.println("[BRACKET] ERROR " + bracket.symbol + ": " + quantity + " @ " + price
+                + " filled after the position was closed — checking for a reversed position");
+        if (listener != null) listener.onLateExitFilled(bracket, quantity, price);
+        checkReversed(bracket, "exit filled after the close");
+    }
+
+    private void checkReversed(BracketOrder bracket, String context) {
+        BrokerSnapshot snap = brokerSnapshot(context);
+        if (snap == null) reversalChecks.put(bracket, clock.getAsLong() + STOP_ACK_GRACE_MS);
+        else closeIfReversed(bracket, snap, context);
+    }
+
+    /**
+     * The engine's own exits oversold: the broker holds a position on the OTHER side of this bracket, no larger
+     * than the bracket (its whole ladder: a rung may have been sold twice too). Cancel the symbol's orders and close it now; it has no stop and no plan.
+     *
+     * @return true when that is the case (also while the closing order is on its way)
+     */
+    private boolean closeIfReversed(BracketOrder bracket, BrokerSnapshot snap, String context) {
+        BrokerPosition pos = snap.position(bracket.symbol);
+        int most = Math.max(bracket.totalQuantity, bracket.ladder == null ? 0 : bracket.ladder.quantity());
+        if (pos == null || pos.isLong == bracket.isLong() || pos.size > most
+                || bracket.observeOnly || (bracket.adopted && !bracket.ownOrders)) return false;
+        BracketOrder current = activeBrackets.get(bracket.symbol);
+        if (current != null && current != bracket) return false;    // a newer position of the engine
+        java.util.function.BiPredicate<String, OrderSide> working = this.entryWorking;
+        if (working != null && working.test(bracket.symbol, bracket.getExitSide())) return false;   // its entry is filling
+        long now = clock.getAsLong();
+        if (bracket.reversalSentAt > 0 && now - bracket.reversalSentAt < STOP_ACK_GRACE_MS) return true;
+        bracket.reversalSentAt = now;
+        bracket.closing = true;
+        reversalChecks.put(bracket, now + STOP_ACK_GRACE_MS);
+        System.err.println("[BRACKET] CRITICAL " + bracket.symbol + " REVERSED by its own exits: broker " + pos + " ("
+                + context + ") — closing it by MARKET");
+        publishBracketEvent(bracket.symbol, "BRACKET: CRITICAL position reversed by own exits — closing " + pos,
+                pos.size, pos.averagePrice);
+        for (BrokerOrder o : snap.ordersFor(bracket.symbol)) cancelWithRetry(o.orderId, "position reversed");
+        OrderSide side = pos.isLong ? OrderSide.SELL : OrderSide.BUY;
+        for (int attempt = 1; attempt <= PROTECTIVE_RETRIES; attempt++) {
+            if (attempt > 1) backoff(attempt - 1);
+            try {
+                java.util.concurrent.atomic.AtomicBoolean booked = new java.util.concurrent.atomic.AtomicBoolean();
+                connector.submitOrder(new com.topstep.trading.domain.Order(bracket.symbol, side,
+                        com.topstep.trading.domain.OrderType.MARKET, pos.size, 0.0), (id, status, price, qty) -> {
+                    if (status == OrderStatus.FILLED && booked.compareAndSet(false, true) && listener != null) {
+                        listener.onReversalClosed(bracket, pos.size, price != null ? price : pos.averagePrice);
+                    }
+                });
+                return true;
+            } catch (Exception e) {
+                System.err.println("[BRACKET] CRITICAL closing the reversed " + bracket.symbol + " position failed (attempt "
+                        + attempt + "): " + e.getMessage());
+            }
+        }
+        publishBracketEvent(bracket.symbol, "BRACKET: CRITICAL reversed position could not be closed — manual intervention required",
+                pos.size, Double.NaN);
+        return true;
+    }
+
+    /** Called every few seconds: a broker view may lag behind the fills that reversed the position. */
+    void recheckReversed() {
+        long now = clock.getAsLong();
+        for (Map.Entry<BracketOrder, Long> e : reversalChecks.entrySet()) {
+            if (now < e.getValue()) continue;
+            BrokerSnapshot snap = brokerSnapshot("reversal re-check " + e.getKey().symbol);
+            if (snap != null && !closeIfReversed(e.getKey(), snap, "re-check")) reversalChecks.remove(e.getKey());
+        }
+    }
+
+    /**
+     * Replace all legs by one stop of {@code quantity} at {@code price}, new stop first. When the broker
+     * refuses it, whole legs that are no longer needed are cancelled so that the rest still covers the
+     * position, and false is returned; reconciliation tries again.
+     */
+    private boolean replaceLegs(BracketOrder bracket, int quantity, double price, String why) {
+        String id = submitStopWithRetry(bracket, quantity, price);
+        if (id != null) {
+            cancelLegs(bracket, why + ": superseded by " + id);
+            installStop(bracket, id, quantity, price);
+            System.out.println("[BRACKET] New stop " + id + " acknowledged: " + bracket.getExitSide() + " STOP "
+                    + quantity + " @ " + price + " (" + why + "), ladder stops cancelled");
+            return true;
+        }
+        for (StopLeg leg : new ArrayList<>(bracket.stopLegs)) {
+            if (legQuantity(bracket) - leg.quantity >= quantity
+                    && cancelWithRetry(leg.orderId, why + ": not needed any more") != CancelResult.FAILED) {
+                dropLeg(bracket, leg);
+            }
+        }
+        if (legQuantity(bracket) > quantity) {
+            // No combination of whole stops fits: one of the exact size at the level the broker does accept.
+            id = submitStopWithRetry(bracket, quantity, bracket.stopPrice);
+            if (id != null) {
+                double level = bracket.stopPrice;
+                cancelLegs(bracket, why + ": superseded by " + id);
+                installStop(bracket, id, quantity, level);
+            }
+        }
+        publishBracketEvent(bracket.symbol, "BRACKET: " + why + " refused — the stop stays at "
+                + bracket.stopPrice, quantity, price);
+        return false;
+    }
+
+    /** {@link #enforceProtection} for a bracket with several stops: their sum must equal the position. */
+    private void enforceLegs(BracketOrder bracket, BrokerSnapshot snap, String context, boolean mayRequery) {
+        int size = snap.position(bracket.symbol).size;
+        List<BrokerOrder> listed = snap.stopsFor(bracket.symbol, bracket.getExitSide());
+        List<StopLeg> missing = new ArrayList<>();
+        List<BrokerOrder> extras = new ArrayList<>(listed);
+        for (StopLeg leg : bracket.stopLegs) {
+            extras.removeIf(o -> o.orderId.equals(leg.orderId));
+            if (!containsId(listed, leg.orderId) && !inAckGrace(leg.orderId)) missing.add(leg);
+        }
+        int working = legQuantity(bracket);
+        for (StopLeg leg : missing) working -= leg.quantity;
+        if (working < size && !missing.isEmpty()) {
+            if (mayRequery) {
+                BrokerSnapshot again = brokerSnapshot(context + ": re-check ladder stops");
+                if (again != null) enforceProtection(bracket, again, context, false);
+                return;
+            }
+            for (StopLeg leg : missing) {
+                if (cancelWithRetry(leg.orderId, "ladder stop missing from the broker view") == CancelResult.FAILED) {
+                    publishBracketEvent(bracket.symbol, "BRACKET: unlisted stop " + leg.orderId
+                            + " could not be cancelled — no replacement (" + context + ")", size, bracket.stopPrice);
+                    return;
+                }
+                dropLeg(bracket, leg);
+            }
+        }
+        if (working < size) {
+            // Usually the next rung, filled before its callback arrived.
+            if (!addStopLeg(bracket, size - working, context)) {
+                if (!stillRefusedAfterGrace(bracket, context)) return;
+                flattenUnprotected(bracket, size, "ladder stop could not be placed (" + context + ")");
+                return;
+            }
+            stopsRestored.incrementAndGet();
+        }
+        if (!extras.isEmpty()) {
+            cancelExtraStops(bracket, extras, null, bracket.stopLegs.size() + extras.size(), context);
+        }
+        if (working > size) {
+            if (!bracket.closing && clock.getAsLong() - bracket.scaledInAt < STOP_ACK_GRACE_MS) {
+                System.out.println("[BRACKET] BROKER VIEW " + bracket.symbol + " shows position " + size + " but " + working
+                        + " are protected right after a fill — position view lagging, stops kept");
+                return;
+            }
+            exitBegins(bracket, "position smaller than its stops");
+            replaceLegs(bracket, size, bracket.targetStopPrice, context + " (stops exceed the position)");
+        }
+    }
 
     private RiskLimits limits() {
         Supplier<RiskLimits> p = this.riskLimitsProvider;
@@ -477,6 +1018,12 @@ public class BracketOrderManager {
      * acknowledged the order.
      */
     private String submitStopWithRetry(BracketOrder bracket, int quantity, double stopPrice) {
+        return submitStopWithRetry(bracket, quantity, stopPrice,
+                stopListener(bracket));
+    }
+
+    private String submitStopWithRetry(BracketOrder bracket, int quantity, double stopPrice,
+                                       com.topstep.trading.connector.OrderListener onUpdate) {
         if (quantity <= 0) {
             // AGENT-05.11: the LIVE defect tried to place "qty 0" — never again.
             System.err.println("[BRACKET] ERROR refusing to submit a stop for " + bracket.symbol
@@ -487,13 +1034,15 @@ public class BracketOrderManager {
         for (int attempt = 1; attempt <= PROTECTIVE_RETRIES; attempt++) {
             if (attempt > 1) backoff(attempt - 1);
             try {
-                return connector.submitStopOrder(
+                String id = connector.submitStopOrder(
                     bracket.symbol,
                     bracket.getExitSide(),
                     quantity,
                     stopPrice,
-                    (id, status, price, qty) -> handleStopOrderUpdate(bracket, status, price)
+                    onUpdate
                 );
+                rememberExit(id);
+                return id;
             } catch (Exception e) {
                 last = e;
                 protectiveFailures.incrementAndGet();
@@ -509,6 +1058,8 @@ public class BracketOrderManager {
     /** Record a broker-acknowledged stop as the bracket's working stop. */
     private void installStop(BracketOrder bracket, String id, int quantity, double price) {
         bracket.stopOrderId = id;
+        bracket.stopWorked = true;
+        bracket.refusedSince = 0;
         bracket.stopPrice = price;
         bracket.stopQuantity = quantity;
         orderIdToBracket.put(id, bracket);
@@ -571,7 +1122,7 @@ public class BracketOrderManager {
      * called) wins; otherwise the TP ledger. Never a free-running counter.
      */
     int resolveProtectedQuantity(BracketOrder bracket) {
-        int ledger = bracket.totalQuantity - bracket.getTotalFilledTpQuantity();
+        int ledger = bracket.totalQuantity - bracket.getTotalFilledTpQuantity() - bracket.partialExitQuantity;
         ToIntFunction<String> p = this.positionQuantityProvider;
         int fromPosition = 0;
         if (p != null) {
@@ -607,6 +1158,29 @@ public class BracketOrderManager {
                     + ") — the engine never closes a position it does not own");
             return;
         }
+        exitBegins(bracket, "position unprotected");
+        // V7: the stops that do work must not fire next to the market close.
+        // An exit was working before: it may have closed (part of) the position without being reported yet.
+        boolean mayBeClosed = bracket.stopWorked;
+        int alreadyStopped = cancelLegs(bracket, "unprotected flatten");
+        BrokerSnapshot view = mayBeClosed ? brokerSnapshot("before the unprotected flatten") : null;
+        if (view != null) {
+            if (closeIfReversed(bracket, view, why)) return;
+            BrokerPosition held = view.position(bracket.symbol);
+            if (held == null || held.isLong != bracket.isLong()) {
+                System.err.println("[BRACKET] " + bracket.symbol + " (" + why + "): the broker holds nothing to flatten —"
+                        + " waiting for the exit's callback");
+                return;
+            }
+            quantity = Math.min(quantity, held.size);
+            alreadyStopped = 0;                       // the broker's position already accounts for them
+            bracket.remainingQuantity = quantity;     // exits still to be reported are booked when they are
+        }
+        if (alreadyStopped > 0 && alreadyStopped >= quantity) {
+            System.err.println("[BRACKET] " + bracket.symbol + ": every stop already filled — nothing to flatten");
+            return;
+        }
+        quantity -= alreadyStopped;
         unprotectedFlattens.incrementAndGet();
         System.err.println("[BRACKET] ERROR " + bracket.symbol + " position UNPROTECTED (" + why
                 + ") — flattening " + quantity + " by MARKET");
@@ -633,7 +1207,7 @@ public class BracketOrderManager {
                     if (listener != null) {
                         listener.onStopLossFilled(bracket, price != null ? price : bracket.stopPrice);
                     }
-                    sweepSymbolOrders(bracket.symbol, "flat after unprotected flatten");
+                    sweepSymbolOrders(bracket, "flat after unprotected flatten");
                 }
             });
         } catch (Exception e) {
@@ -662,6 +1236,11 @@ public class BracketOrderManager {
                         + quantity + " — NOT touching the working stop " + bracket.stopOrderId);
                 verifyAtBroker(bracket, why + " (quantity guard)");
                 return false;
+            }
+            if (!bracket.stopLegs.isEmpty()) {
+                boolean replaced = replaceLegs(bracket, quantity, newPrice, why);
+                verifyAtBroker(bracket, why);
+                return replaced;
             }
             String oldId = bracket.stopOrderId;
 
@@ -784,12 +1363,17 @@ public class BracketOrderManager {
                         + describe(snap, bracket.symbol, exitSide));
                 return;
             }
+            if (closeIfReversed(bracket, snap, context)) return;
             if (pos.isLong != bracket.isLong()) {
                 System.err.println("[BRACKET] ERROR BROKER VIEW " + bracket.symbol + " after " + context + ": broker position "
                         + pos + " is on the OTHER side of the engine bracket (" + (bracket.isLong() ? "LONG" : "SHORT")
                         + ") — manual check required");
                 publishBracketEvent(bracket.symbol, "BRACKET: broker position side differs from bracket — " + pos,
                         pos.size, pos.averagePrice);
+                return;
+            }
+            if (!bracket.stopLegs.isEmpty()) {
+                enforceLegs(bracket, snap, context, mayRequery);
                 return;
             }
             int size = pos.size;
@@ -857,12 +1441,12 @@ public class BracketOrderManager {
                 if (bracket.stopOrderId != null) forgetStop(bracket, bracket.stopOrderId);
                 installStop(bracket, keep.orderId, keep.size, Double.isNaN(keep.stopPrice) ? bracket.stopPrice : keep.stopPrice);
                 connector.trackExistingOrder(keep.orderId, bracket.symbol, keep.size, exitSide, bracket.stopPrice,
-                        (id, status, price, qty) -> handleStopOrderUpdate(bracket, status, price));
+                        stopListener(bracket));
             }
             if (stops.size() > 1) {
                 cancelExtraStops(bracket, stops, keep, stops.size(), context);
             }
-            if (keep.size != size) {
+            if (keep.size != size && !(bracket.stopFillingInParts && bracket.stopQuantity == size)) {
                 double price = Double.isNaN(keep.stopPrice) ? bracket.stopPrice : keep.stopPrice;
                 System.err.println("[BRACKET] ERROR stop " + keep + " size " + keep.size + " != broker position size " + size
                         + " for " + bracket.symbol + " — resizing (place-then-cancel)");
@@ -970,6 +1554,7 @@ public class BracketOrderManager {
                 placedAt = prev;
             }
         }
+        if (id == null && bracket.ladder != null && !stillRefusedAfterGrace(bracket, context)) return;
         if (id == null) {
             flattenUnprotected(bracket, size, "stop missing at broker and could not be re-placed (" + context + ")");
             return;
@@ -986,8 +1571,16 @@ public class BracketOrderManager {
      * broker and verify the book is empty. Refuses (and logs) if the broker
      * still shows a position — a stop is never stripped from an open position.
      */
-    void sweepSymbolOrders(String symbol, String why) {
+    void sweepSymbolOrders(String symbol, String why) { sweepSymbolOrders(symbol, null, why); }
+
+    private void sweepSymbolOrders(BracketOrder closed, String why) { sweepSymbolOrders(closed.symbol, closed, why); }
+
+    private void sweepSymbolOrders(String symbol, BracketOrder closed, String why) {
         BrokerSnapshot snap = brokerSnapshot("flat sweep " + symbol);
+        if (closed != null && (snap == null || snap.position(symbol) != null)) {
+            if (snap != null && closeIfReversed(closed, snap, why)) return;
+            reversalChecks.putIfAbsent(closed, clock.getAsLong() + STOP_ACK_GRACE_MS);   // the view may lag
+        }
         if (snap == null) {
             System.err.println("[BRACKET] could NOT verify that " + symbol + " has no working orders after " + why
                     + " (broker view unavailable)");
@@ -1217,9 +1810,10 @@ public class BracketOrderManager {
                     exitSide,
                     level.quantity,
                     level.price,
-                    (id, status, price, qty) -> handlePartialTakeProfitUpdate(bracket, level, status, price, tickSize)
+                    (id, status, price, qty) -> handlePartialTakeProfitUpdate(bracket, level, status, price, qty, tickSize)
                 );
                 level.orderId = tpOrderId;
+                rememberExit(tpOrderId);
                 orderIdToBracket.put(tpOrderId, bracket);
                 tpOrderIdToLevel.put(tpOrderId, level);
                 System.out.println("  ✓ TP" + (i + 1) + " acknowledged by TopstepX: " + tpOrderId);
@@ -1284,7 +1878,7 @@ public class BracketOrderManager {
                     exitSide,
                     quantity,
                     takeProfitPrice,
-                    (id, status, price, qty) -> handleTakeProfitOrderUpdate(bracket, status, price)
+                    (id, status, price, qty) -> handleTakeProfitOrderUpdate(bracket, status, price, qty)
                 );
             } catch (Exception e) {
                 protectiveFailures.incrementAndGet();
@@ -1294,6 +1888,7 @@ public class BracketOrderManager {
         }
         if (tpOrderId != null) {
             bracket.takeProfitOrderId = tpOrderId;
+            rememberExit(tpOrderId);
             orderIdToBracket.put(tpOrderId, bracket);
             System.out.println("  ✓ Take Profit acknowledged by TopstepX: " + tpOrderId);
         } else {
@@ -1312,28 +1907,51 @@ public class BracketOrderManager {
     /**
      * Handle partial take profit fill (from multi-level TP).
      */
-    private void handlePartialTakeProfitUpdate(BracketOrder bracket, TakeProfitLevel level,
-                                                OrderStatus status, Double fillPrice, double tickSize) {
-        if (status != OrderStatus.FILLED) {
+    private void handlePartialTakeProfitUpdate(BracketOrder bracket, TakeProfitLevel level, OrderStatus status,
+                                                Double fillPrice, Integer qty, double tickSize) {
+        boolean done = status == OrderStatus.FILLED;
+        if (!done && status != OrderStatus.PARTIALLY_FILLED) {
             return;
         }
         synchronized (bracket) {
-            if (bracket.canceled || level.filled) {
+            if (level.filled) {
                 return;
             }
-            level.filled = true;
+            int left = level.quantity - level.partial;
+            int n = done ? left : Math.min(left, qty == null ? 0 : qty);
+            double price = fillPrice != null ? fillPrice : level.price;
+            if (isClosed(bracket)) {
+                level.filled = done;
+                level.partial += n;
+                lateExit(bracket, n, price);
+                return;
+            }
+            if (n <= 0 && !done) return;
+            exitBegins(bracket, "target hit");
+            int open = resolveProtectedQuantity(bracket);
+            level.filled = done;
+            if (!done) level.partial += n;
             // AGENT-05.11: remaining comes from the TP ledger here, and the
             // stop quantity below from the POSITION — no decrementing counter.
-            bracket.remainingQuantity = Math.max(0, bracket.totalQuantity - bracket.getTotalFilledTpQuantity());
+            bracket.remainingQuantity = Math.max(0, bracket.totalQuantity - bracket.getTotalFilledTpQuantity()
+                    - bracket.partialExitQuantity);
 
             System.out.println("\n🎯 PARTIAL TP FILLED: " + bracket.symbol);
             System.out.println("  Level: " + level.rMultiple + "R @ " + fillPrice);
-            System.out.println("  Quantity: " + level.quantity + " contracts");
+            System.out.println("  Quantity: " + n + " contracts");
             System.out.println("  Remaining: " + bracket.remainingQuantity + " contracts");
 
-            // Notify listener (the runner reduces the engine Position here)
-            if (listener != null) {
-                listener.onPartialTakeProfitFilled(bracket, level, fillPrice != null ? fillPrice : level.price);
+            // Notify listener (the runner reduces the engine Position here). Contracts beyond the open
+            // position were sold twice (a stop was faster) and are handled as such.
+            int booked = Math.min(n, open);
+            if (listener != null && booked > 0) {
+                listener.onPartialTakeProfitFilled(bracket, booked == level.quantity ? level
+                        : new TakeProfitLevel(level.rMultiple, level.percentage, level.price, booked), price);
+            }
+            if (!done && n < open) {
+                // The order goes on filling; the stops must not stay larger than the position meanwhile.
+                verifyAtBroker(bracket, "target filled in part");
+                return;
             }
 
             int protectedQty = resolveProtectedQuantity(bracket);
@@ -1342,17 +1960,20 @@ public class BracketOrderManager {
                 System.out.println("  ✓ All take profits filled for " + bracket.symbol + " — position flat");
 
                 // Position fully closed: cancel the stop, then sweep the book.
+                cancelLegs(bracket, "All take profits filled");
                 if (bracket.stopOrderId != null && !bracket.stopFilled) {
                     cancelAtBroker(bracket.stopOrderId, "All take profits filled");
                 }
                 removeBracket(bracket);
-                sweepSymbolOrders(bracket.symbol, "final take profit");
+                sweepSymbolOrders(bracket, "final take profit");
 
                 if (listener != null) {
                     listener.onTakeProfitFilled(bracket, fillPrice != null ? fillPrice : level.price);
                 }
+                lateExit(bracket, n - booked, price);
                 return;
             }
+            if (bracket.reversalSentAt > 0) return;   // the broker position is gone already: no stop to move
             bracket.remainingQuantity = protectedQty;
             if (!bracket.hasUnfilledTakeProfits()) {
                 System.err.println("[BRACKET] WARN " + bracket.symbol + ": no take-profit left working but " + protectedQty
@@ -1399,6 +2020,7 @@ public class BracketOrderManager {
             }
         }
 
+        exitBegins(bracket, "stop moves to breakeven");
         int quantity = resolveProtectedQuantity(bracket);
         System.out.println("\n[BRACKET] 🔒 MOVING STOP TO BREAKEVEN: " + bracket.symbol);
         System.out.println("  Entry: " + bracket.entryPrice);
@@ -1453,14 +2075,48 @@ public class BracketOrderManager {
     /**
      * Handle stop loss order status update.
      */
-    private void handleStopOrderUpdate(BracketOrder bracket, OrderStatus status, Double fillPrice) {
-        if (status != OrderStatus.FILLED) {
+    private void handleStopOrderUpdate(BracketOrder bracket, OrderStatus status, Double fillPrice, Integer qty) {
+        boolean done = status == OrderStatus.FILLED;
+        if (!done && status != OrderStatus.PARTIALLY_FILLED) {
             return;
         }
         synchronized (bracket) {
-            if (bracket.canceled || bracket.stopFilled) {
+            int n = qty == null ? 0 : qty;
+            double price = fillPrice != null ? fillPrice : bracket.stopPrice;
+            if (isClosed(bracket)) {
+                lateExit(bracket, n, price);
                 return;
             }
+            int open = resolveProtectedQuantity(bracket);
+            if (!done && n < open) {
+                if (n <= 0) return;
+                exitBegins(bracket, "stop hit");
+                bracket.stopFillingInParts = true;
+                bracket.stopQuantity -= n;
+                stopClosedPart(bracket, n, open, price);
+                verifyAtBroker(bracket, "stop filled in part");
+                return;
+            }
+            stopClosedPosition(bracket, n, open, fillPrice);
+        }
+    }
+
+    /** One listener per stop order: a repeated FILLED for the same order is ignored. */
+    private com.topstep.trading.connector.OrderListener stopListener(BracketOrder bracket) {
+        boolean[] done = new boolean[1];
+        return (id, status, price, qty) -> {
+            synchronized (bracket) {
+                if (done[0]) return;
+                handleStopOrderUpdate(bracket, status, price, qty);
+                done[0] = status == OrderStatus.FILLED;
+            }
+        };
+    }
+
+    /** The stop closed what was open. {@code n} contracts filled (0 = unknown), {@code open} were left. */
+    private void stopClosedPosition(BracketOrder bracket, int n, int open, Double fillPrice) {
+        synchronized (bracket) {
+            exitBegins(bracket, "stop hit");
             bracket.stopFilled = true;
             System.out.println("\n⛔ STOP LOSS FILLED: " + bracket.symbol + " @ " + fillPrice);
 
@@ -1477,23 +2133,44 @@ public class BracketOrderManager {
             }
 
             removeBracket(bracket);
-            sweepSymbolOrders(bracket.symbol, "stop loss fill");
+            sweepSymbolOrders(bracket, "stop loss fill");
 
             if (listener != null) {
                 listener.onStopLossFilled(bracket, fillPrice != null ? fillPrice : bracket.stopPrice);
             }
+            if (open > 0) lateExit(bracket, n - open, fillPrice != null ? fillPrice : bracket.stopPrice);
         }
     }
 
     /**
      * Handle legacy single take profit order status update.
      */
-    private void handleTakeProfitOrderUpdate(BracketOrder bracket, OrderStatus status, Double fillPrice) {
-        if (status != OrderStatus.FILLED) {
+    private void handleTakeProfitOrderUpdate(BracketOrder bracket, OrderStatus status, Double fillPrice, Integer qty) {
+        boolean done = status == OrderStatus.FILLED;
+        if (!done && status != OrderStatus.PARTIALLY_FILLED) {
             return;
         }
         synchronized (bracket) {
-            if (bracket.canceled || bracket.takeProfitFilled) {
+            if (bracket.takeProfitFilled) {
+                return;
+            }
+            int n = qty == null ? 0 : qty;
+            double price = fillPrice != null ? fillPrice : bracket.takeProfitPrice;
+            if (isClosed(bracket)) {
+                bracket.takeProfitFilled = done;
+                lateExit(bracket, n, price);
+                return;
+            }
+            int open = resolveProtectedQuantity(bracket);
+            if (!done && n < open) {
+                if (n <= 0) return;
+                exitBegins(bracket, "target hit");
+                bracket.partialExitQuantity += n;
+                bracket.remainingQuantity = open - n;
+                if (listener != null) {
+                    listener.onPartialTakeProfitFilled(bracket, new TakeProfitLevel(0, 0, price, n), price);
+                }
+                verifyAtBroker(bracket, "target filled in part");
                 return;
             }
             bracket.takeProfitFilled = true;
@@ -1504,7 +2181,7 @@ public class BracketOrderManager {
             }
 
             removeBracket(bracket);
-            sweepSymbolOrders(bracket.symbol, "take profit fill");
+            sweepSymbolOrders(bracket, "take profit fill");
 
             if (listener != null) {
                 listener.onTakeProfitFilled(bracket, fillPrice != null ? fillPrice : bracket.takeProfitPrice);
@@ -1518,6 +2195,10 @@ public class BracketOrderManager {
     private void removeBracket(BracketOrder bracket) {
         activeBrackets.remove(bracket.symbol, bracket);
 
+        for (StopLeg leg : bracket.stopLegs) {
+            orderIdToBracket.remove(leg.orderId);
+            stopAckedAt.remove(leg.orderId);
+        }
         if (bracket.stopOrderId != null) {
             orderIdToBracket.remove(bracket.stopOrderId);
             stopAckedAt.remove(bracket.stopOrderId);
@@ -1548,6 +2229,8 @@ public class BracketOrderManager {
         synchronized (bracket) {
             bracket.canceled = true;
             System.out.println("[BRACKET] Canceling bracket for " + symbol + ": " + reason);
+            exitBegins(bracket, reason);
+            cancelLegs(bracket, reason);
 
             if (bracket.stopOrderId != null && !bracket.stopFilled) {
                 cancelAtBroker(bracket.stopOrderId, reason);
@@ -1655,10 +2338,11 @@ public class BracketOrderManager {
                 publishBracketEvent(bracket.symbol, "BRACKET: broker flat, bracket dropped (no fill callback)",
                         bracket.remainingQuantity, bracket.stopPrice);
                 synchronized (bracket) {
+                    exitBegins(bracket, "position closed at the broker");
                     bracket.canceled = true;
                     removeBracket(bracket);
                 }
-                sweepSymbolOrders(bracket.symbol, "broker flat (reconciliation)");
+                sweepSymbolOrders(bracket, "broker flat (reconciliation)");
                 if (listener != null) {
                     // AGENT-05.13: typed callback so the runner releases the position.
                     listener.onBrokerFlat(bracket, "BROKER_FLAT: broker shows no position (reconciliation)");
@@ -1686,6 +2370,7 @@ public class BracketOrderManager {
             adoptPosition(pos, snap, ctx, false);
         }
         untrackedSightings.keySet().retainAll(seen);
+        cancelLeftoverExits(snap);
     }
 
     /**
@@ -1759,11 +2444,13 @@ public class BracketOrderManager {
                 pos.averagePrice, pos.size, entrySide, null);
         b.adopted = true;
         b.movedToBreakeven = true; // no engine-side breakeven logic for adopted positions
+        OrderStore st = this.orderStore;
+        b.ownOrders = st != null && snap.ordersFor(pos.symbol).stream().anyMatch(o -> st.isExit(o.orderId));
         List<BrokerOrder> stops = snap.stopsFor(pos.symbol, b.getExitSide());
         int maxContracts = limits().getMaxContracts();
         String side = pos.isLong ? "LONG" : "SHORT";
 
-        if (forceObserveOnly || pos.size > maxContracts) {
+        if (forceObserveOnly || pos.size > maxContracts && !b.ownOrders) {
             b.observeOnly = true;
             // The owner's stop (if any) is REPORTED only — never tracked, resized or cancelled.
             double ownerStop = stops.isEmpty() || Double.isNaN(stops.get(0).stopPrice) ? 0.0 : stops.get(0).stopPrice;
@@ -1785,14 +2472,30 @@ public class BracketOrderManager {
         }
 
         synchronized (b) {
-            if (!stops.isEmpty()) {
+            if (stops.size() > 1 && stops.stream().mapToInt(o -> o.size).sum() == pos.size
+                    && b.ownOrders) {
+                // V7: the stops of a laddered entry from before a restart. Together they are exactly right:
+                // keep them all instead of cancelling down to one and being short of protection meanwhile.
+                b.stopPrice = stops.get(0).stopPrice;
+                b.targetStopPrice = b.stopPrice;
+                b.originalStopPrice = b.stopPrice;
+                for (BrokerOrder o : stops) {
+                    StopLeg leg = new StopLeg(o.size);
+                    leg.orderId = o.orderId;
+                    trackLeg(b, leg);
+                    connector.trackExistingOrder(o.orderId, pos.symbol, o.size, b.getExitSide(), o.stopPrice,
+                            (id, status, price, qty) -> handleStopLegUpdate(b, leg, status, price, qty));
+                }
+                activeBrackets.put(pos.symbol, b);
+                System.err.println("[BRACKET] adopted " + pos.symbol + " with its " + stops.size() + " ladder stops " + stops);
+            } else if (!stops.isEmpty()) {
                 BrokerOrder keep = stops.get(0);
                 double px = Double.isNaN(keep.stopPrice) ? 0.0 : keep.stopPrice;
                 b.targetStopPrice = px;
                 b.originalStopPrice = px;
                 installStop(b, keep.orderId, keep.size, px);
                 connector.trackExistingOrder(keep.orderId, pos.symbol, keep.size, b.getExitSide(), px,
-                        (id, status, price, qty) -> handleStopOrderUpdate(b, status, price));
+                        stopListener(b));
                 activeBrackets.put(pos.symbol, b);
                 System.err.println("[BRACKET] adopted " + pos.symbol + " with its working broker stop " + keep);
                 enforceProtection(b, snap, "adoption");

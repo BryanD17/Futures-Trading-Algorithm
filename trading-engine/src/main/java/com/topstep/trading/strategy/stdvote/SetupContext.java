@@ -186,6 +186,11 @@ public final class SetupContext {
     public java.time.Instant oteAlarmAt;
     /** Far edge (stop side) of the PD array behind the entry; NaN when none. */
     public double pdArrayFarEdge = Double.NaN;
+    /** V7: bounds of the PD array behind the entry; NaN when none. */
+    public double pdArrayLow = Double.NaN;
+    public double pdArrayHigh = Double.NaN;
+    /** V7: ATR of the entry-anatomy timeframe at the emission attempt; NaN when unknown. */
+    public double detectorAtr = Double.NaN;
     /** Post-sweep extreme (short: highest high since the sweep); NaN when unknown. */
     public double sweepExtreme = Double.NaN;
     /** Target ladder: T1 = 0.5, T2 = 0.382, T3 = leg terminus (0 = not planned). */
@@ -276,6 +281,9 @@ public final class SetupContext {
         oteArmedAt = null;
         oteAlarmAt = null;
         pdArrayFarEdge = Double.NaN;
+        pdArrayLow = Double.NaN;
+        pdArrayHigh = Double.NaN;
+        detectorAtr = Double.NaN;
         sweepExtreme = Double.NaN;
         t1 = 0.0;
         t2 = 0.0;

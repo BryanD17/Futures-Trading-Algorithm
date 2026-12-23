@@ -109,6 +109,11 @@ public final class RiskLimits {
      * - Max Loss Limit: $2,000
      * - Profit Target: $3,000 (to pass evaluation)
      */
+    /** These limits with another per-trade contract cap. */
+    public RiskLimits withMaxContracts(int contracts) {
+        return toBuilder().maxContracts(contracts).build();
+    }
+
     /**
      * V6 Agent 05.2: these engine limits re-railed to a Lucid account profile
      * (config/lucid_profiles.yaml): MLL / trailing drawdown, profit target and

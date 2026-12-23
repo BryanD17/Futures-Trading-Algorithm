@@ -37,6 +37,11 @@ final class TopstepAccountGuard {
         return "topstep.allowedAccounts=" + policy();
     }
 
+    /** Practice by name AND confirmed simulated. */
+    static boolean isPractice(JsonNode account) {
+        return PRACTICE_NAME.matcher(account.path("name").asText("")).find() && account.path("simulated").asBoolean(false);
+    }
+
     /** Throws unless the API proves that this account may be traded. */
     static void require(JsonNode account) throws IOException {
         String name = account.path("name").asText("");
