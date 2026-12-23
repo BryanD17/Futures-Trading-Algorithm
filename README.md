@@ -14,6 +14,7 @@ An ICT/SMC futures strategy with two separate ways to trade it. No profit is pro
 What V7 adds to the Java engine, everything off by default:
 
 - **Momentum strategy**: one MNQ contract, a decision every half hour; `live.strategy=MOMENTUM` trades it instead of V7 (`docs/v7/MOMENTUM.md`).
+- **Model 1**: momentum and V7 on one account, up to 5 MNQ, one position at a time, shared daily limits per account phase; `live.strategy=COMBINED` (`docs/v7/MODEL1.md`).
 - **Entry ladder**: up to three limits across the entry zone, each filled contract with its own stop.
 - **Advisors**: news, daily trend, order flow, gamma. They can skip or shrink a trade or bring its target closer, never enlarge it.
 - **Lucid follower**: copies confirmed Topstep fills to Lucid accounts; dry run first (`docs/v7/LUCID_FOLLOWER.md`).

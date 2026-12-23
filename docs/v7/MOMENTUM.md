@@ -1,7 +1,8 @@
 # The momentum strategy
 
-`config/profiles/practice.properties` now switches the practice account to this strategy. The older strategy (called V7)
-keeps running next to it, but only writes down what it would have done. The two never trade at the same time.
+This page describes momentum trading **alone**, with `live.strategy=MOMENTUM`. The older strategy (called V7) then keeps running
+next to it, but only writes down what it would have done. The practice settings now use both together, which changes the size, the stop
+and the daily limits: [MODEL1.md](MODEL1.md).
 
 ## What it does
 
@@ -23,13 +24,16 @@ So a trade can last from half an hour to most of the day, and some days have non
 
 **Daily profit lock** (`momentum.profitLock`, on in the practice settings). R is what one trade risks, about $250. Once
 the day has been up 2R, it stops for the day when half of the day's best result is given back. That limit is set and raised
-only at the end of a half hour, never in between: moving it faster ruined the result in the tests. After a start later than
+only at the end of a half hour, never in between: moving it faster ruined the result in the tests. After a first start later than
 10:00 the lock is off for the rest of that day, because the engine does not know the earlier trades.
 
 **Daily profit stop** (`momentum.maxDailyProfit`, $1,550 in the practice settings): once the day is up that many dollars, open
 trade included and before fees, it closes the trade and stops for the day. To change it, edit the number in
 `~/topstep-trading/engine.properties` and start again; `0` switches it off. It checks once a minute and closes at the market
-price, so the day can end a little below the amount. After a start later than 10:00 it counts from that start.
+price, so the day can end a little below the amount. After a first start later than 10:00 it counts from that start.
+
+**A restart during the day** changes neither: the day is saved in `~/topstep-trading/momentum.state`, so an ended day stays ended.
+A trade that closed while the program was off is not counted.
 
 ## How it protects the account
 
@@ -68,7 +72,7 @@ Every half hour one line, for example (made-up numbers):
 ## Switch back to V7
 
 In `~/topstep-trading/engine.properties` set `live.strategy=V7`, then stop and start the engine. Do it with no trade open.
-Any value other than `V7` or `MOMENTUM` stops the start with an error.
+Any value other than `V7`, `MOMENTUM` or `COMBINED` stops the start with an error.
 
 ## What is unproven
 
