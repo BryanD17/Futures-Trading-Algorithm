@@ -15,7 +15,7 @@ public final class Advisors {
         list.add(new TrendAdvisor());   // trend
         // orderflow
         list.add(new GexAdvisor());   // gex
-        // model
+        list.add(new ModelAdvisor());   // model
         return new AdvisorChain(list);
     }
 }
