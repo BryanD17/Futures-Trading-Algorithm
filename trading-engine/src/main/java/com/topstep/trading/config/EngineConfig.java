@@ -245,6 +245,38 @@ public final class EngineConfig {
         k.add(secret("topstep.username", "TopstepX username"));
         k.add(secret("topstep.apiKey", "TopstepX API key"));
         k.add(secret("topstep.accountId", "TopstepX account id"));
+        // V7 (docs/v7/SPEC.md): every feature is OFF by default
+        k.add(key("live.enabled", Type.BOOL, "false", "V7: allow LIVE mode (Topstep API, from the owner's own computer)"));
+        k.add(key("topstep.allowedAccounts", Type.ENUM, "PRACTICE", "V7: PRACTICE = practice accounts only | SIMULATED = also Combine / Express Funded"));
+        k.add(key("entry.ladder.enabled", Type.BOOL, "false", "V7: split the entry into up to 3 resting limits across the PD array"));
+        k.add(key("entry.ladder.weights", Type.CSV, "3,2,1", "V7: contracts per rung, first-reached price first"));
+        k.add(key("entry.ladder.ttlMinutes", Type.INT, "90", "V7: cancel unfilled rungs after this many minutes"));
+        k.add(key("entry.ladder.maxContracts", Type.INT, "6", "V7: total contracts across the ladder (risk budget still caps it)"));
+        k.add(key("advisor.news.mode", Type.ENUM, "OFF", "V7 news pause + post-release bias: OFF | SHADOW (log only) | ACTIVE"));
+        k.add(key("advisor.trend.mode", Type.ENUM, "OFF", "V7 daily trend: OFF | SHADOW (log only) | ACTIVE"));
+        k.add(key("advisor.orderflow.mode", Type.ENUM, "OFF", "V7 order flow delta: OFF | SHADOW (log only) | ACTIVE"));
+        k.add(key("advisor.gex.mode", Type.ENUM, "OFF", "V7 gamma regime + walls: OFF | SHADOW (log only) | ACTIVE"));
+        k.add(key("advisor.model.mode", Type.ENUM, "OFF", "V7 trained setup model: OFF | SHADOW (log only) | ACTIVE"));
+        k.add(key("news.pauseBeforeMinutes", Type.INT, "5", "V7: no new entries this long before a high-impact USD release"));
+        k.add(key("news.pauseAfterMinutes", Type.INT, "10", "V7: no new entries this long after a high-impact USD release"));
+        k.add(key("news.biasMaxMinutes", Type.INT, "120", "V7: how long the post-release bias stays in force"));
+        k.add(key("news.calendarFile", Type.PATH, "", "V7: economic calendar cache / import file (empty = default location)"));
+        k.add(key("trend.emaDays", Type.INT, "20", "V7: daily trend EMA length"));
+        k.add(key("trend.againstMultiplier", Type.DOUBLE, "0.5", "V7: size multiplier against the daily trend"));
+        k.add(key("orderflow.windowSeconds", Type.INT, "60", "V7: delta window before the decision"));
+        k.add(key("orderflow.againstMultiplier", Type.DOUBLE, "0.5", "V7: size multiplier when delta opposes the trade"));
+        k.add(key("gex.file", Type.PATH, "", "V7: gamma levels file (empty = default location)"));
+        k.add(key("gex.maxAgeHours", Type.INT, "30", "V7: older gamma data is ignored"));
+        k.add(key("gex.negativeMultiplier", Type.DOUBLE, "0.5", "V7: size multiplier in negative gamma"));
+        k.add(key("gex.wallTicks", Type.INT, "20", "V7: distance that counts as \"at the wall\""));
+        k.add(key("model.file", Type.PATH, "", "V7: trained model JSON (empty = default location)"));
+        k.add(key("model.skipBelow", Type.DOUBLE, "0.0", "V7: skip below this win probability (0 = the value stored in the model file)"));
+        k.add(key("follower.enabled", Type.BOOL, "false", "V7: copy leader fills to the relay accounts"));
+        k.add(key("follower.dryRun", Type.BOOL, "true", "V7: log follower orders instead of sending them"));
+        k.add(key("follower.maxContracts", Type.INT, "6", "V7: follower size cap per account"));
+        k.add(secret("follower.url", "V7: relay endpoint"));
+        k.add(secret("follower.key", "V7: relay key"));
+        k.add(secret("follower.accounts", "V7: follower account names (csv)"));
         // ictlib (observation only)
         k.add(key("ictlib.enabled", Type.BOOL, "true", "ictlib master"));
         k.add(key("ictlib.displacement.meanLen", Type.INT, "5", "ictlib"));
