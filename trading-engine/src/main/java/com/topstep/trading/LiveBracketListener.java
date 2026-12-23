@@ -9,6 +9,7 @@ import com.topstep.trading.execution.ExecutionEngine;
 import com.topstep.trading.follower.LeaderEvents;
 
 import java.util.function.ObjDoubleConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -33,14 +34,18 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
     private final ObjDoubleConsumer<String> positionClosedNotifier;
     /** V7: told only what the broker confirmed; its methods return at once and never throw. */
     private final Supplier<LeaderEvents> follower;
+    /** Books a close of ours that was executed although its answer was lost; false when there is none. */
+    private final Predicate<String> unansweredClose;
 
     LiveBracketListener(AccountState accountState, ExecutionEngine executionEngine, EventBus eventBus,
                         ObjDoubleConsumer<String> positionClosedNotifier) {
-        this(accountState, executionEngine, eventBus, positionClosedNotifier, () -> LeaderEvents.NONE);
+        this(accountState, executionEngine, eventBus, positionClosedNotifier, () -> LeaderEvents.NONE, symbol -> false);
     }
 
     LiveBracketListener(AccountState accountState, ExecutionEngine executionEngine, EventBus eventBus,
-                        ObjDoubleConsumer<String> positionClosedNotifier, Supplier<LeaderEvents> follower) {
+                        ObjDoubleConsumer<String> positionClosedNotifier, Supplier<LeaderEvents> follower,
+                        Predicate<String> unansweredClose) {
+        this.unansweredClose = unansweredClose;
         this.follower = follower;
         this.accountState = accountState;
         this.executionEngine = executionEngine;
@@ -208,6 +213,7 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         String sym = bracket.symbol;
         follower.get().onClosed(sym, "broker flat");
         System.out.println("[BRACKET] Bracket canceled for " + sym + ": " + reason);
+        if (unansweredClose.test(sym)) return;
         Position pos = accountState.getPosition(sym);
         boolean adopted = pos != null ? pos.isAdopted() : bracket.adopted;
         accountState.closePosition(sym);

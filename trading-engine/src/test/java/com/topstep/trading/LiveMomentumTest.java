@@ -47,9 +47,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class LiveMomentumTest {
 
     private static final ZoneId NY = ZoneId.of("America/New_York");
-    private static final LocalDate TODAY = LocalDate.of(2026, 10, 14);
     private static final double INSIDE = 30030, ABOVE = 30100, BELOW = 29900;
 
+    /** 14 October 2026 unless a test says otherwise. */
+    private LocalDate today = LocalDate.of(2026, 10, 14);
     @TempDir Path dir;
     private final Broker broker = new Broker();
     private final MovingClock clock = new MovingClock();
@@ -72,7 +73,9 @@ class LiveMomentumTest {
     private static final class Broker extends LadderHarness.FakeBroker {
         final Map<String, MarketDataListener> listeners = new ConcurrentHashMap<>();
         final List<Candle> replay = new ArrayList<>();
-        List<Candle> history = days(14);
+        List<Candle> history;
+        double balance = 50_000;
+        @Override public double getAccountBalance() { return balance; }
         @Override public void subscribeMarketData(String s, MarketDataListener l) {
             listeners.put(s, l);
             if (s.equals("MNQ")) replay.forEach(l::onCandle);
@@ -85,9 +88,9 @@ class LiveMomentumTest {
     }
 
     /** Whole sessions before today, open 30000, every half hour closes 0.1% higher. */
-    private static List<Candle> days(int n) {
+    private List<Candle> days(int n) {
         List<Candle> out = new ArrayList<>();
-        for (LocalDate d = TODAY.minusDays(1); n > 0; d = d.minusDays(1)) {
+        for (LocalDate d = today.minusDays(1); n > 0; d = d.minusDays(1)) {
             if (d.getDayOfWeek() == DayOfWeek.SATURDAY || d.getDayOfWeek() == DayOfWeek.SUNDAY) continue;
             n--;
             for (int s = 0; s < 13; s++) {
@@ -98,9 +101,9 @@ class LiveMomentumTest {
         return out;
     }
 
-    private static Instant at(int minute) { return TODAY.atTime(9, 30).plusMinutes(minute).atZone(NY).toInstant(); }
+    private Instant at(int minute) { return today.atTime(9, 30).plusMinutes(minute).atZone(NY).toInstant(); }
 
-    private static Candle candle(String symbol, int minute, double price) {
+    private Candle candle(String symbol, int minute, double price) {
         return new Candle(symbol, at(minute), price, price, price, price, 10);
     }
 
@@ -108,6 +111,7 @@ class LiveMomentumTest {
 
     @BeforeEach void quiet() {
         System.setOut(new PrintStream(log, true, StandardCharsets.UTF_8));
+        broker.history = days(14);
         set("live.strategy", "MOMENTUM");
         set("ote.stats.file", dir.resolve("ote").toString());
         set("profile.sim.file", dir.resolve("profiles").toString());
@@ -161,11 +165,19 @@ class LiveMomentumTest {
         while (minute < to) one(price);
     }
 
-    private void one(double price) {
-        clock.now = at(minute).plusSeconds(61);
-        broker.price = price;
-        broker.listeners.get("MNQ").onCandle(candle("MNQ", minute++, price));
+    private void one(double price) { one(price, price, price); }
+
+    private void one(double high, double low, double close) {
+        unsettled(high, low, close);
         settle();
+    }
+
+    /** A candle after which the reports of the broker have not arrived yet. */
+    private void unsettled(double high, double low, double close) {
+        clock.now = at(minute).plusSeconds(61);
+        broker.price = close;
+        broker.listeners.get("MNQ").onCandle(new Candle("MNQ", at(minute++), close, high, low, close, 10));
+        assertThat(runner.getEventBusForTest().awaitIdle(10_000)).isTrue();
     }
 
     private void settle() {
@@ -212,7 +224,7 @@ class LiveMomentumTest {
 
     @Test void aLongEntryGetsExactlyOneStopOfOneContractAndTheExitCancelsTheBracketAndCloses() throws Exception {
         start();
-        assertThat(text()).contains("strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, 14/14 days of history)")
+        assertThat(text()).contains("strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock off, 14/14 days of history)")
                 .doesNotContain("NO TRADES");
         live(30, INSIDE);
         assertThat(broker.ops).as("10:00: inside the noise area").isEmpty();
@@ -308,31 +320,276 @@ class LiveMomentumTest {
         assertThat(flat()).isTrue();
     }
 
-    @Test void aCloseThatFailedIsRepeatedOnTheNextCandle() throws Exception {
+    // ── a close that fails ──────────────────────────────────────────────
+
+    /** The 11:00 decision wants to close, and the broker's order entry is down. */
+    private void failingClose() throws Exception {
         openLong();
-        broker.failMarket = 1;
-        clock.now = at(89).plusSeconds(61);
         live(89, INSIDE);
-        broker.price = INSIDE;
-        clock.now = at(90).plusSeconds(1);
-        broker.listeners.get("MNQ").onCandle(candle("MNQ", minute++, INSIDE));
+        broker.failMarket = 1000;
+    }
+
+    @Test void aCloseThatFailedIsRepeatedOnTheNextCandleAndTheStopNeverLeaves() throws Exception {
+        failingClose();
+        live(95, INSIDE);   // settle() checks after every candle: working stops == position
         assertThat(broker.position).isEqualTo(1);
+        assertThat(broker.ops).as("the stop placed after the entry was never touched").noneMatch(o -> o.startsWith("CANCEL"));
+        broker.failMarket = 0;
         one(INSIDE);
         assertThat(markets()).containsExactly("MARKET SELL 1");
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(broker.cash * 2);
+    }
+
+    @Test void aFailingCloseBetweenReconciliationsKeepsTheStop() throws Exception {
+        failingClose();
+        for (int i = 0; i < 4; i++) {
+            one(INSIDE);
+            for (int k = 0; k < 2; k++) {
+                clock.now = clock.now.plusSeconds(20);
+                reconcile();
+                settle();
+            }
+        }
+        broker.failMarket = 0;
+        one(INSIDE);
+        reconcile();
+        settle();
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        assertThat(markets()).hasSize(1);
+    }
+
+    @Test void aFailingCloseWithTheBrokersViewDownKeepsTheStopAndIsNotSentAgainBlindly() throws Exception {
+        openLong();
+        live(89, INSIDE);
+        broker.failMarket = 1;
+        broker.snapshotDown = true;
+        live(95, INSIDE);
+        assertThat(broker.position).isEqualTo(1);
+        assertThat(markets()).as("the first one may have been executed: nobody can tell").isEmpty();
+        broker.snapshotDown = false;
+        one(INSIDE);
+        assertThat(markets()).hasSize(1);
         assertThat(flat()).isTrue();
     }
 
-    @Test void aCloseWhoseAnswerWasLostIsNotSentTwice() throws Exception {
+    @Test void theStopThatFillsBetweenTwoFailedClosesIsTheOnlyExit() throws Exception {
+        failingClose();
+        one(INSIDE);
+        broker.trade(29977);        // the stop fills, its report is late
+        broker.failMarket = 0;
+        unsettled(29977, 29977, 29977);
+        settle();
+        live(100, 29990);
+        assertThat(markets()).isEmpty();
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(broker.cash * 2);
+        assertThat(runner.getAccountState().getTradesToday()).isEqualTo(1);
+    }
+
+    @Test void aStopFillReportedLateDoesNotCrossWithTheHalfHourExit() throws Exception {
+        openLong();
+        live(89, 30070);
+        broker.trade(29970);
+        unsettled(29970, 29970, 29970);   // the decision wants short
+        settle();
+        assertThat(markets()).isEmpty();
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        one(29970);
+        assertThat(entries()).as("then the reversal goes on").hasSize(2);
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo((29970 - 30102) * 2.0);
+    }
+
+    @Test void aCloseWhoseAnswerWasLostIsNotSentTwiceAndIsBookedOnce() throws Exception {
         openLong();
         live(89, INSIDE);
         broker.failMarket = 1;
-        broker.price = INSIDE;
-        clock.now = at(90).plusSeconds(1);
-        broker.listeners.get("MNQ").onCandle(candle("MNQ", minute++, INSIDE));
-        broker.position = 0;   // the order was executed although the call failed
-        live(95, INSIDE);
+        unsettled(INSIDE, INSIDE, INSIDE);
+        broker.position = 0;   // executed although the call failed
+        broker.cash += INSIDE;
+        broker.balance = 50_000 + broker.cash * 2;
+        live(95, INSIDE + 20);
         assertThat(markets()).isEmpty();
         assertThat(flat()).as("%s", broker.ops).isTrue();
+        assertThat(runner.getAccountState().getRealizedPnL()).as("at the price of that moment").isEqualTo(-144).isEqualTo(broker.cash * 2);
+        assertThat(runner.getAccountState().getNetDailyPnl()).isEqualTo(-144);
+        assertThat(runner.getAccountState().getTradesToday()).isEqualTo(1);
+        assertThat(runner.getExecutionEngine().getCompletedTrades()).hasSize(1)
+                .allMatch(t -> t.getNotes().contains("estimated price") && t.getExitPrice() == INSIDE);
+        runner.syncAccountBalance();
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(-144);
+        assertThat(runner.getAccountState().getCurrentBalance()).isEqualTo(broker.balance);
+    }
+
+    @Test void theReconciliationBooksALostCloseToo() throws Exception {
+        openLong();
+        live(89, INSIDE);
+        broker.failMarket = 1;
+        unsettled(INSIDE, INSIDE, INSIDE);
+        broker.position = 0;
+        reconcile();
+        reconcile();
+        settle();
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        live(95, INSIDE);
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(-144);
+        assertThat(runner.getAccountState().getTradesToday()).isEqualTo(1);
+    }
+
+    @Test void aKillSwitchWhoseCloseFailsKeepsTheStopAndRepeats() throws Exception {
+        openLong();
+        broker.failMarket = 1;
+        runner.activateKillSwitch("test");
+        settle();
+        assertThat(broker.position).isEqualTo(1);
+        clock.now = clock.now.plusSeconds(60);
+        runner.checkFlattenByTime();
+        settle();
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+    }
+
+    @Test void stoppingTheEngineWithAPositionThatCannotBeClosedLeavesItsStop() throws Exception {
+        openLong();
+        broker.failMarket = 1000;
+        EngineFacade.getInstance().stop();
+        broker.deliver(null);
+        assertThat(broker.position).isEqualTo(1);
+        assertThat(broker.stops(OrderSide.SELL)).isEqualTo(1);
+    }
+
+    private void reconcile() throws Exception {
+        var f = LiveEngineRunner.class.getDeclaredField("bracketManager");
+        f.setAccessible(true);
+        ((com.topstep.trading.execution.BracketOrderManager) f.get(runner)).reconcileWithBroker();
+        broker.deliver(null);
+    }
+
+    @Test void anEntryThatFillsWhileItIsCancelledIsClosedAgain() throws Exception {
+        start();
+        live(30, INSIDE);
+        live(60, ABOVE);
+        live(62, 30150);
+        broker.fillAll(BracketBroker.ORDER_TYPE_LIMIT, OrderSide.BUY, Double.NaN, 30102);   // filled, not reported
+        one(30102);
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+    }
+
+    @Test void aShortMirrorsALongAndABigBudgetStillGivesOneContractAtTheTestedStop() throws Exception {
+        start();
+        runner.setRiskLimits(withRiskPerTrade(2000));
+        live(30, INSIDE);
+        live(60, BELOW);
+        fill();
+        assertThat(broker.book.values().stream().map(r -> r.side + (r.type == BracketBroker.ORDER_TYPE_STOP ? " STOP " : " LIMIT ") + r.left
+                + " @ " + r.price)).containsExactly("BUY STOP 1 @ 30032.5", "BUY LIMIT 1 @ 28702.0");
+    }
+
+    @Test void noPositionIsMovedToBreakeven() throws Exception {
+        openLong();
+        live(80, 30240);
+        live(200, 30600);
+        assertThat(broker.ops.stream().filter(o -> o.contains(" STOP "))).containsExactly("PLACE 101 SELL STOP 1 @ 29977.25");
+    }
+
+    // ── profit lock: 1 R is 124.75 points here, 2 R is 30351.50 ─────────
+
+    private void openLongWithLock() throws Exception {
+        set("momentum.profitLock", "true");
+        openLong();
+        assertThat(text()).contains("profit lock on");
+        live(75, 30110);
+    }
+
+    @Test void theLockIsSetAndRaisedAtHalfHoursOnlyAndATouchEndsTheDay() throws Exception {
+        openLongWithLock();
+        one(30460, 30110, 30300);      // up 2.87 R inside the bar
+        one(30300, 30103, 30300);      // down to 0 R again: nothing is set yet
+        live(90, 30330);
+        assertThat(text()).contains("PROFIT LOCK: the day ends if its result falls to 1.43 R");   // 30281.00
+        one(30700, 30281.25, 30400);   // up 4.8 R: would be a floor of 30401 if it moved inside the bar
+        one(30400, 30281.25, 30400);
+        assertThat(markets()).isEmpty();
+        one(30400, 30280.75, 30300);
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        live(390, 30600);
+        assertThat(entries()).as("no more trades today").hasSize(1);
+        assertThat(flat()).isTrue();
+
+        minute = 1440;                 // the next day
+        live(1470, 30600);
+        live(1500, 31500);
+        assertThat(broker.limits(OrderSide.BUY)).as("trades again").isEqualTo(1);
+    }
+
+    @Test void theFloorIsRaisedAtTheNextHalfHour() throws Exception {
+        openLongWithLock();
+        one(30460, 30110, 30300);
+        live(90, 30330);
+        one(30700, 30300, 30600);
+        live(120, 30600);
+        assertThat(text()).contains("falls to 1.43 R", "falls to 2.40 R");   // 30401.00
+        one(30600, 30400.75, 30500);
+        assertThat(markets()).hasSize(1);
+    }
+
+    @Test void aDayAlreadyBelowTheFloorWhenItIsSetEndsAtOnce() throws Exception {
+        openLongWithLock();
+        one(30460, 30110, 30300);
+        live(89, 30200);
+        assertThat(markets()).isEmpty();
+        one(30200);                    // the decision alone would keep the trade
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        live(200, 30200);
+        assertThat(entries()).hasSize(1);
+    }
+
+    @Test void closedTradesOfTheDayCountTowardsTheLock() throws Exception {
+        openLongWithLock();
+        live(80, 30252);
+        runner.flattenAllPositions("by hand");   // +1.2 R
+        settle();
+        live(90, 30252);
+        fill();                                  // in again at 30254
+        live(120, 30380);                        // +1.01 R more: 2.2 R
+        assertThat(text()).contains("falls to 1.11 R");
+        assertThat(enginePosition()).isEqualTo(1);
+    }
+
+    @Test void withoutTheKeyTheLockDoesNothing() throws Exception {
+        openLong();
+        assertThat(text()).contains("profit lock off");
+        one(30460, 30110, 30300);
+        live(100, 30200);
+        assertThat(markets()).isEmpty();
+        assertThat(text()).doesNotContain("PROFIT LOCK");
+    }
+
+    @Test void afterARestartDuringTheDayTheLockIsOffUntilTomorrow() throws Exception {
+        set("momentum.profitLock", "true");
+        broker.position = 1;
+        broker.average = 30102;
+        start(75, INSIDE, ABOVE, ABOVE);
+        one(30460, 30110, 30300);
+        live(100, 30200);
+        assertThat(markets()).isEmpty();
+        assertThat(text().split("PROFIT LOCK off today", -1)).hasSize(2);
+    }
+
+    // ── holidays ────────────────────────────────────────────────────────
+
+    @Test void onAnEarlyCloseDayNothingIsOpenedAndWhateverIsOpenIsClosed() throws Exception {
+        today = LocalDate.of(2026, 12, 24);
+        broker.history = days(14);
+        broker.position = 1;
+        broker.average = 30102;
+        start();
+        assertThat(text()).contains("NO TRADES on 2026-12-24: early close on Christmas Eve");
+        one(INSIDE);
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        live(100, ABOVE);
+        assertThat(entries()).isEmpty();
+        assertThat(text().split("no trades on 2026-12-24", -1)).as("logged once").hasSize(2);
     }
 
     // ── only one strategy trades ────────────────────────────────────────
