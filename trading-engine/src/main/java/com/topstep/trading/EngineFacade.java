@@ -216,7 +216,7 @@ public class EngineFacade {
         if (currentMode == Mode.SIM && simRunner != null && simRunner.isRunning()) {
             throw new IllegalStateException("SIM mode already running");
         }
-        if (currentMode == Mode.LIVE && liveRunner != null && liveRunner.isRunning()) {
+        if (liveActive()) {
             throw new IllegalStateException("Cannot start SIM while LIVE is running");
         }
 
@@ -244,14 +244,28 @@ public class EngineFacade {
         }
     }
 
+    /** LIVE is running, or still connecting / loading history. */
+    private boolean liveActive() {
+        return currentMode == Mode.LIVE && liveRunner != null
+                && (liveRunner.isRunning() || liveRunner.isStarting());
+    }
+
+    /** LIVE is connecting / loading history and does not trade yet. */
+    public boolean isStarting() {
+        LiveEngineRunner r = liveRunner;
+        return currentMode == Mode.LIVE && r != null && r.isStarting();
+    }
+
     /**
-     * Start LIVE mode.
-     * WARNING: This connects to real markets and uses real money!
+     * Start LIVE mode: the owner's Topstep account through the TopstepX API.
+     *
+     * @throws LiveTradingDisabledException unless {@code live.enabled=true}
+     * @throws IllegalStateException when LIVE / SIM already runs, credentials are
+     *         missing, or TopstepX refused the login or the account guard the account
      */
     public synchronized void startLive() {
-        // V6 Agent 05.1 (R6): no Java code path places a live order.
-        LiveTradingRemovedException.fail();
-        if (currentMode == Mode.LIVE && liveRunner != null && liveRunner.isRunning()) {
+        LiveTradingDisabledException.requireEnabled();
+        if (liveActive()) {
             throw new IllegalStateException("LIVE mode already running");
         }
         if (currentMode == Mode.SIM && simRunner != null && simRunner.isRunning()) {
@@ -279,11 +293,14 @@ public class EngineFacade {
         liveThread.setDaemon(false);
         liveThread.start();
 
-        // Give it a moment to start
-        try {
-            Thread.sleep(1000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        // Login + account guard happen first; report their refusal to the caller
+        // (below the dashboard's 10 s request timeout).
+        liveRunner.awaitConnectedOrFailed(8_000);
+        String failure = liveRunner.getStartFailure();
+        if (failure != null) {
+            liveRunner = null;
+            currentMode = Mode.STOPPED;
+            throw new IllegalStateException("LIVE did not start: " + failure);
         }
     }
 
@@ -377,7 +394,12 @@ public class EngineFacade {
             simRunner.stop();
         }
         if (currentMode == Mode.LIVE && liveRunner != null) {
-            liveRunner.stop();
+            // LiveEngineRunner.stop() alone cancels the stops and leaves the
+            // position open (H3): flatten first. Also covers a stop while loading.
+            // The second flatten retries a close that failed under an earlier kill switch.
+            liveRunner.activateKillSwitch("Engine stop requested");
+            liveRunner.flattenAllPositions("Engine stop requested");
+            liveRunner.emergencyShutdown("Engine stop requested");
         }
 
         currentMode = Mode.STOPPED;

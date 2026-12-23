@@ -8,17 +8,13 @@ import java.util.List;
 
 /**
  * V6 Agent 05.1: the broker surface the {@code BracketOrderManager} needs,
- * extracted from the (removed) TopstepX connector so the bracket safety logic
- * (stop never lost, adoption, flat sweep) stays compiled and unit-tested
- * against a connector-agnostic interface.
- *
- * <p>No production class implements this in V6: live trading runs on
- * TradingView + relay (RUNBOOK_TRADINGVIEW.md). The legacy TopstepX
- * implementation lives in {@code trading-engine/legacy/} (not compiled).
+ * extracted from the TopstepX connector so the bracket safety logic
+ * (stop never lost, adoption, flat sweep) is unit-tested against a
+ * connector-agnostic interface. {@link TopstepConnector} implements it (V7).
  */
 public interface BracketBroker extends TradingConnector {
 
-    /** Broker order type code: Stop (market). (ProjectX value, kept for the legacy wire.) */
+    /** Broker order type code: Stop (market). (ProjectX value.) */
     int ORDER_TYPE_STOP = 4;
     /** Broker order type code: Limit. */
     int ORDER_TYPE_LIMIT = 1;

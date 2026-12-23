@@ -3,6 +3,8 @@ package com.topstep.trading;
 // LIVE Trading Engine - Clean Version (no duplicates)
 import com.topstep.trading.connector.TradingConnector;
 import com.topstep.trading.connector.BracketBroker;
+import com.topstep.trading.connector.TopstepConnector;
+import com.topstep.trading.connector.TopstepCredentials;
 import com.topstep.trading.domain.*;
 import com.topstep.trading.engine.MultiInstrumentEngine;
 import com.topstep.trading.event.EventBus;
@@ -57,7 +59,7 @@ import java.util.stream.Collectors;
  * - Shared correlation tracker for cross-instrument SMT divergence
  *
  * IMPORTANT: Before running LIVE:
- * 1. Set environment variables for credentials
+ * 1. Follow docs/v7/TOPSTEP_SETUP.md (live.enabled, credentials file)
  * 2. Test extensively in SIM mode
  * 3. Start with small position sizes
  * 4. Monitor closely for the first few sessions
@@ -183,6 +185,11 @@ public class LiveEngineRunner {
     // EXPRESS Funded Account flag - these accounts start at $0 balance (not $50K)
     // Balance represents P&L accumulated since account creation
     private final boolean isExpressAccount;
+    private final TopstepCredentials credentials;
+    /** start() entered and not yet running (history loading). */
+    private final AtomicBoolean starting = new AtomicBoolean(false);
+    /** Why start() failed; null while it has not. */
+    private volatile String startFailure;
 
     // === Convex Payoff Optimization: Lifecycle-aware dynamic risk sizing ===
     private final AccountLifecycle lifecycle;
@@ -209,10 +216,16 @@ public class LiveEngineRunner {
      * Create a new LIVE engine with custom configuration.
      */
     public LiveEngineRunner(double startingBalance, RiskLimits riskLimits) {
-        // V6 Agent 05.1 (R6): the Topstep connector is gone; LIVE fails loud
-        // before any credential is read or any connection is attempted.
-        LiveTradingRemovedException.fail();
-        this.isExpressAccount = false;
+        // V7 H5: off unless live.enabled=true, checked before any credential
+        // is read or any connection is attempted.
+        LiveTradingDisabledException.requireEnabled();
+
+        // Resolve credentials once (system properties / ~/.topstep file / env)
+        // so the EXPRESS check and the connector agree on the account.
+        this.credentials = TopstepCredentials.load();
+
+        // Express Funded Accounts start at $0
+        this.isExpressAccount = credentials.accountId.toUpperCase().contains("EXPRESS");
 
         // For Express accounts, override starting balance to $0
         // Express accounts track P&L from zero, not from a funded amount
@@ -435,7 +448,7 @@ public class LiveEngineRunner {
         eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
 
         System.out.println("\n" + "!".repeat(60));
-        System.out.println("! LIVE ENGINE INITIALIZED - REAL MONEY AT RISK !");
+        System.out.println("! LIVE ENGINE INITIALIZED - account " + credentials.accountId + " !");
         System.out.println("!".repeat(60));
         System.out.println("  Starting Balance: $" + String.format("%.2f", startingBalance));
         System.out.println("  Daily Loss Limit: $" + String.format("%.2f", riskLimits.getDailyLossLimit()));
@@ -492,12 +505,10 @@ public class LiveEngineRunner {
         }
     }
 
-    /**
-     * V6 Agent 05.1: there is no live connector (the TopstepX connector moved to
-     * trading-engine/legacy, not compiled). Fails loud.
-     */
+    /** The TopstepX connector for the resolved credentials (nothing is sent until {@link #start()}). */
     private TradingConnector createConnector() {
-        throw new LiveTradingRemovedException();
+        return new TopstepConnector(credentials.apiUrl, credentials.username,
+            credentials.apiKey, credentials.accountId);
     }
 
     /**
@@ -509,6 +520,7 @@ public class LiveEngineRunner {
             System.out.println("LIVE engine already running");
             return;
         }
+        starting.set(true);
 
         // Final safety confirmation
         System.out.println("\n" + "=".repeat(60));
@@ -539,6 +551,10 @@ public class LiveEngineRunner {
                 System.out.println("  Max drawdown to: -$" + String.format("%.2f",
                     riskLimits.getMaxLossLimit() - liveBalance));
             } else {
+                // The max-loss line trails the REAL balance: a practice account
+                // starts at $150K, and against the 50K default the $2,000 limit
+                // could never trigger. Only ever raises the mark.
+                accountState.updateHighestEndOfDayBalance(liveBalance);
                 System.out.println("✓ Account balance synced: $" + String.format("%.2f", liveBalance));
             }
 
@@ -682,6 +698,12 @@ public class LiveEngineRunner {
             System.out.println("✓ Account balance sync scheduled (every " + BALANCE_SYNC_INTERVAL_MINUTES + " minutes)");
 
             running.set(true);
+            starting.set(false);
+            if (killSwitchActive.get()) {
+                // Stop / kill switch requested while history was still loading.
+                stop();
+                return;
+            }
 
             System.out.println("\n" + "✓".repeat(60));
             System.out.println("✓ LIVE ENGINE STARTED - TRADING ACTIVE ✓");
@@ -693,7 +715,16 @@ public class LiveEngineRunner {
         } catch (Exception e) {
             com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.start", e);
             System.err.println("\n❌ FATAL ERROR: " + e.getMessage());
+            boolean neverRan = !running.get();
             emergencyShutdown("Fatal error during startup");
+            if (neverRan) {
+                // stop() is a no-op before running: release the threads here.
+                scheduler.shutdownNow();
+                eventBus.stop();
+                connector.disconnect();
+            }
+            startFailure = e.getMessage() != null ? e.getMessage() : e.toString();
+            starting.set(false);
         }
     }
 
@@ -1692,6 +1723,7 @@ public class LiveEngineRunner {
         System.out.println("!".repeat(60));
 
         killSwitchActive.set(true);
+        cancelPendingOrders();   // a resting entry must not fill after the kill switch
         flattenAllPositions("Kill switch: " + reason);
 
         System.out.println("\n⛔ All new orders blocked until manual reset");
@@ -2097,6 +2129,22 @@ public class LiveEngineRunner {
     /** Swap in updated limits (tighten-only validation lives in EngineFacade.updateRiskSettings). */
     public void setRiskLimits(RiskLimits limits) { this.riskLimits = limits; }
     public boolean isRunning() { return running.get(); }
+    /** start() is still connecting / loading history. */
+    public boolean isStarting() { return starting.get(); }
+    /** Why start() failed, or null. */
+    public String getStartFailure() { return startFailure; }
+
+    /** Wait until the broker accepted login + account, start failed, or the time is up. */
+    void awaitConnectedOrFailed(long timeoutMs) {
+        long end = System.currentTimeMillis() + timeoutMs;
+        try {
+            while (startFailure == null && !connector.isConnected() && System.currentTimeMillis() < end) {
+                Thread.sleep(50);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
     public boolean isPaused() { return paused.get(); }
     public boolean isKillSwitchActive() { return killSwitchActive.get(); }
     public MultiInstrumentEngine getMultiEngine() { return multiEngine; }
@@ -2162,5 +2210,8 @@ public class LiveEngineRunner {
 
         // Start the engine
         runner.start();
+        if (runner.getStartFailure() != null) {
+            throw new IllegalStateException(runner.getStartFailure());
+        }
     }
 }

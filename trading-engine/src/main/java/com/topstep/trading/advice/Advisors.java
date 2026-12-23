@@ -12,9 +12,9 @@ public final class Advisors {
     public static AdvisorChain defaultChain() {
         List<SignalAdvisor> list = new ArrayList<>();
         // news
-        // trend
+        list.add(new TrendAdvisor());   // trend
         // orderflow
-        // gex
+        list.add(new GexAdvisor());   // gex
         // model
         return new AdvisorChain(list);
     }

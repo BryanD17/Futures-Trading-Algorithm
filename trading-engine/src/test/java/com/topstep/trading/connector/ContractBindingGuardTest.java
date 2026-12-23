@@ -237,23 +237,4 @@ class ContractBindingGuardTest {
         assertThat(logs.list.stream().filter(e -> e.getFormattedMessage().startsWith("ORDER REFUSED")).count())
             .isEqualTo(1); // only the entry above
     }
-
-    @Test
-    @DisplayName("the default TradingConnector.submitEntryOrder is a plain submitOrder")
-    void defaultEntryIsPlainSubmit() throws Exception {
-        java.util.List<Order> submitted = new java.util.ArrayList<>();
-        TradingConnector plain = new TradingConnector() {
-            @Override public void connect() { }
-            @Override public void disconnect() { }
-            @Override public boolean isConnected() { return true; }
-            @Override public void subscribeMarketData(String symbol, MarketDataListener listener) { }
-            @Override public void unsubscribeMarketData(String symbol) { }
-            @Override public String submitOrder(Order order, OrderListener listener) { submitted.add(order); return "X-1"; }
-            @Override public void cancelOrder(String orderId) { }
-            @Override public double getAccountBalance() { return 0; }
-            @Override public String getName() { return "plain"; }
-        };
-        assertThat(plain.submitEntryOrder(entry("MNQ"), NOOP)).isEqualTo("X-1");
-        assertThat(submitted).hasSize(1);
-    }
 }

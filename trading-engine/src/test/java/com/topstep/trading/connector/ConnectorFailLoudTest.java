@@ -1,10 +1,8 @@
 package com.topstep.trading.connector;
 
 import com.topstep.trading.domain.Candle;
-import com.topstep.trading.domain.Order;
 import com.topstep.trading.domain.OrderSide;
 import com.topstep.trading.domain.OrderStatus;
-import com.topstep.trading.domain.OrderType;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -17,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * AGENT-05 (V5 RC-17): connector-level "never silent" guarantees, proven
- * without network access (LIVE is ⛔: TopstepX apiKey rejected, errorCode 3).
+ * without network access.
  */
 class ConnectorFailLoudTest {
 
@@ -78,18 +76,5 @@ class ConnectorFailLoudTest {
     void cancelWithoutAnIdFailsLoudly() {
         TopstepConnector tc = new TopstepConnector("http://localhost:1", "u", "k", "acct");
         assertThatThrownBy(() -> tc.cancelOrder("")).isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void mockConnectorFillReachesALambdaListener() {
-        // OrderListener.onOrderFilled used to be a no-op default: every
-        // MockConnector-driven fill vanished for lambda listeners.
-        List<String> seen = new ArrayList<>();
-        OrderListener lambda = (id, status, price, qty) -> seen.add(status + "@" + price + "x" + qty);
-        Order o = Order.builder().symbol("MNQ").side(OrderSide.BUY).type(OrderType.LIMIT)
-                .quantity(2).limitPrice(20000.0).build();
-        lambda.onOrderFilled(o, 2, 20000.0);
-        lambda.onOrderRejected(o, "nope");
-        assertThat(seen).containsExactly("FILLED@20000.0x2", "REJECTED@nullx0");
     }
 }

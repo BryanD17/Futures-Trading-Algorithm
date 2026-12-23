@@ -240,7 +240,7 @@ public final class EngineConfig {
         k.add(key("backtest.commissionPerSide", Type.DOUBLE, "1.55", "backtest commission ($/side/contract)"));
         k.add(key("backtest.slippageTicks", Type.INT, "1", "backtest slippage (ticks/side)"));
         // broker
-        k.add(key("topstep.allowNonSimulated", Type.BOOL, "false", "allow a real-money (non-simulated) account"));
+        k.add(key("topstep.allowNonSimulated", Type.BOOL, "false", "ignored since V7: a real-money (non-simulated) account is always refused"));
         k.add(secret("topstep.apiUrl", "TopstepX API URL (else credentials file / env)"));
         k.add(secret("topstep.username", "TopstepX username"));
         k.add(secret("topstep.apiKey", "TopstepX API key"));
@@ -704,7 +704,7 @@ public final class EngineConfig {
                 + getInt("htf.backfill.days", 30) + " day(s) [clamped 7..90]");
         out.add("TRADE PROFILE: " + getString("trade.profile", "STRICT"));
         out.add("ACCOUNT GUARD: topstep.allowNonSimulated=" + nonSim
-                + (nonSim ? " (REAL-MONEY ACCOUNTS ALLOWED)" : " (practice/simulated accounts only)"));
+                + (nonSim ? " (IGNORED since V7: real-money accounts are always refused)" : " (practice/simulated accounts only)"));
         return out;
     }
 

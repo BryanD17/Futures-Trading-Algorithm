@@ -95,8 +95,7 @@ public final class TopstepCredentials {
     }
 
     private static TopstepCredentials logged(TopstepCredentials creds) {
-        logger.info("Topstep credentials loaded from {} — account={}, username={}",
-            creds.source, creds.accountId, creds.username);
+        logger.info("Topstep credentials loaded from {} — account={}", creds.source, creds.accountId);
         return creds;
     }
 
