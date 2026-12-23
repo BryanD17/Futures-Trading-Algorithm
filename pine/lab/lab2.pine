@@ -51,7 +51,7 @@ method txt(Stat this) =>
             o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.hb.get(k), "#.#")
     o
 // ---------------------------------------------------------------- A. OTE
-struct() =>
+swingState() =>
     float ph = ta.pivothigh(high, i_piv, i_piv)
     float pl = ta.pivotlow(low, i_piv, i_piv)
     var float lh = na
@@ -80,8 +80,8 @@ struct() =>
     if tr == -1 and not na(pl)
         al := math.min(al, pl)
     [tr, ah, al]
-[tr, ah, al] = struct()
-[hTr, hA, hL] = request.security(syminfo.tickerid, i_htf, struct())
+[tr, ah, al] = swingState()
+[hTr, hA, hL] = request.security(syminfo.tickerid, i_htf, swingState())
 var array<float> zt = array.new<float>()
 var array<float> zb = array.new<float>()
 var array<int> zd = array.new<int>()
