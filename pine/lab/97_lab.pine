@@ -120,16 +120,20 @@ labClose(LabSig s) =>
     for v = 0 to s.fill < 0 ? 0 : LV - 1
         o += "," + labT(s.mfe.get(v)) + (s.dead.get(v) ? "" : "a") + "," + labT(s.bmfe.get(v)) + (s.bdead.get(v) ? "" : "a")
     o
+bool labLtf = na(ltH) ? false : ltH.size() > 0
+array<float> labHi = labLtf ? ltH : array.from(high)     // no 1m history this far back: walk the 5m candles (stop first)
+array<float> labLo = labLtf ? ltL : array.from(low)
+array<float> labCl = labLtf ? ltC : array.from(close)
 bool labEnd = etMin(time_close) >= 1000 and etMin(time_close) < 1080
 if barstate.isconfirmed
     if labOpen.size() > 0
         for q = labOpen.size() - 1 to 0
             LabSig s = labOpen.get(q)
-            if not s.gone and ltH.size() > 0
-                for i = 0 to ltH.size() - 1
-                    s.age += 1
-                    float hh = ltH.get(i)
-                    float lo = ltL.get(i)
+            if not s.gone
+                for i = 0 to labHi.size() - 1
+                    s.age += labLtf ? 1 : 5
+                    float hh = labHi.get(i)
+                    float lo = labLo.get(i)
                     float fav = s.d > 0 ? hh - s.e : s.e - lo
                     float adv = s.d > 0 ? s.e - lo : hh - s.e
                     bool now = false
@@ -158,7 +162,7 @@ if barstate.isconfirmed
                                     s.dead.set(v, true)
                                 else if not now
                                     s.mfe.set(v, math.max(s.mfe.get(v), f))
-                    s.last := s.d > 0 ? ltC.get(i) - s.e : s.e - ltC.get(i)
+                    s.last := s.d > 0 ? labCl.get(i) - s.e : s.e - labCl.get(i)
             if s.gone or labEnd or time - s.t > 86400000
                 labOut.push(labClose(s))
                 labOpen.remove(q)
