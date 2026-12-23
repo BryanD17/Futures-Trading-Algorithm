@@ -11,6 +11,7 @@ const string G_TIME    = "Time (America/New_York)"
 const string G_STRAT   = "Strategy (V5 effective config)"
 const string G_SMT     = "SMT"
 const string G_RELAY   = "Relay"
+const string G_ADVISOR = "Advisors (V7, can only reduce size)"
 const string G_DEBUG   = "Debug"
 
 // ---- [Account] (Agent 03, task 03.4 / I7): AccountProfile dropdown + CUSTOM numbers. The block below
@@ -24,7 +25,10 @@ i_haltAtProfit = input.float(0.0, "haltAtProfit$ (0 = off)", minval = 0, group =
 // ---- [Risk] (Agent 03, tasks 03.2/03.3/03.5). rrMin/rrMax feed the M7 gate inside 70 (PORT_MAP O10).
 i_rrMin = input.float(1.0, "rrMin (RR(T1) floor)", minval = 0.1, step = 0.1, group = G_RISK, tooltip = "EngineConfig: risk.rrFloor = 1.0 (validator M7: reject when RR(T1) < floor). Evaluated vs the Java entry reference (sigEntryRef) so Pine and Java agree on WHETHER to trade (GOLDEN_SIGNALS §1).")
 i_rrMax = input.float(5.0, "rrMax (RR(final) ceiling)", minval = 0.5, step = 0.5, group = G_RISK, tooltip = "EngineConfig: risk.rrCeiling = 5.0 (target = furthest rung with RR <= ceiling; validator M7 rejects RR(final) > ceiling)")
-i_entryMode       = input.string("MARKET_ON_CONFIRM", "ENTRY_MODE", options = ["MARKET_ON_CONFIRM", "BROKER_LIMIT"], group = G_RISK, tooltip = "MARKET_ON_CONFIRM (V6 default, GOLDEN_SIGNALS §1): market entry at the confirmed 5m close with the stop + T1 bracket attached. BROKER_LIMIT = deferred to V7 (Section 9): selecting it places NO orders.")
+i_entryMode       = input.string("MARKET_ON_CONFIRM", "ENTRY_MODE", options = ["MARKET_ON_CONFIRM", "BROKER_LIMIT", "LADDER_LIMIT"], group = G_RISK, tooltip = "MARKET_ON_CONFIRM (default, unchanged from V6): market entry at the confirmed 5m close. BROKER_LIMIT: one resting limit at the planned entry. LADDER_LIMIT: up to 3 resting limits at the near edge / line / far edge of the PD array. The two limit modes are for BACKTEST and CHART use: their relay messages are always a DRY RUN (docs/RUNBOOK_TRADINGVIEW.md section 12).")
+i_ladderWeights   = input.string("3,2,1", "ladder weights (first-reached price first)", group = G_RISK, tooltip = "EngineConfig: entry.ladder.weights = 3,2,1. LADDER_LIMIT only.")
+i_ladderMax       = input.int(6, "ladder max micros (all rungs)", minval = 1, group = G_RISK, tooltip = "EngineConfig: entry.ladder.maxContracts = 6. LADDER_LIMIT only, and there it REPLACES the 'max micros per trade' cap. The plan profile caps and the risk budget still apply to the whole ladder.")
+i_limitTtlMin     = input.int(90, "cancel unfilled limits after (min)", minval = 5, maxval = 180, group = G_RISK, tooltip = "EngineConfig: entry.ladder.ttlMinutes = 90. BROKER_LIMIT and LADDER_LIMIT. Checked at each 5m close.")
 i_riskPerTrade    = input.float(250.0, "riskPerTrade$", minval = 1, group = G_RISK, tooltip = "EngineConfig: risk per trade $250 (StdvOteSizer.riskDerived budget, PORT_MAP S5). contracts = floor(budget / (stopTicks x tickValue)); budget = min(riskPerTrade$, soft daily room, MLL room - drawdownBuffer$).")
 i_maxMicrosTrade  = input.int(5, "max micros per trade (strategy cap)", minval = 1, group = G_RISK, tooltip = "Java effective cap RiskLimits.maxContracts = 5 (PORT_MAP §10.1; oracle sizes never exceed 5). Strategy policy, not a plan number: final size = min(profile maxContracts, profile scalingCap, this, risk-derived) (I4). Raise only after the parity run (Agent 06).")
 i_minStopTicks    = input.int(8, "minStopTicks", minval = 1, group = G_RISK, tooltip = "I6 anti-microscalp: reject when |fill - stop| < this many ticks (Java ADOPTED_MIN_STOP_TICKS = 8). Oracle minimum = 32 ticks.")
@@ -103,11 +107,22 @@ i_smtEnabled  = input.bool(true, "SMT enabled", group = G_SMT, tooltip = "Correl
 i_smtSymbol   = input.symbol("CME_MINI:MES1!", "smtSymbol", group = G_SMT, tooltip = "SMT correlate (Java: MES). Data only.")
 i_smtLookback = input.int(20, "SMT lookback (1m closes)", minval = 3, group = G_SMT, tooltip = "EngineConfig: StdvOteRunnerStrategy hasSMTDivergence lookback = 20")
 
+// ---- [Advisors] V7 (72_advisors; order flow inputs exist only in the premium build)
+i_trendMode    = input.string("OFF", "daily trend mode", options = ["OFF", "SHADOW", "ACTIVE"], group = G_ADVISOR, tooltip = "EngineConfig: advisor.trend.mode. Yesterday's daily close vs its EMA. SHADOW = log only. ACTIVE = smaller size against the daily trend.")
+i_trendLen     = input.int(20, "daily trend EMA (days)", minval = 2, group = G_ADVISOR, tooltip = "EngineConfig: trend.emaDays = 20")
+i_trendAgainst = input.float(0.5, "size x against the daily trend", minval = 0.1, maxval = 1.0, step = 0.1, group = G_ADVISOR, tooltip = "EngineConfig: trend.againstMultiplier = 0.5. Never below 1 contract.")
+i_gexRegime    = input.string("NONE", "gamma regime (manual)", options = ["NONE", "POSITIVE", "NEGATIVE"], group = G_ADVISOR, tooltip = "Typed in by you. NEGATIVE = smaller size while the levels are fresh. NONE / POSITIVE = no effect.")
+i_gexNegMult   = input.float(0.5, "size x in negative gamma", minval = 0.1, maxval = 1.0, step = 0.1, group = G_ADVISOR, tooltip = "EngineConfig: gex.negativeMultiplier = 0.5. Never below 1 contract.")
+i_gexCallWall  = input.float(0.0, "call wall (0 = empty)", minval = 0, group = G_ADVISOR, tooltip = "In futures points of THIS chart. Drawn only; it never changes a trade.")
+i_gexPutWall   = input.float(0.0, "put wall (0 = empty)", minval = 0, group = G_ADVISOR, tooltip = "In futures points of THIS chart. Drawn only; it never changes a trade.")
+i_gexAsOf      = input.time(timestamp("01 Jan 2020 00:00 +0000"), "gamma read at", group = G_ADVISOR, tooltip = "When you read the gamma levels. Before this time and after the max age they have no effect, so a backtest never sees them early.")
+i_gexMaxAgeH   = input.int(30, "gamma max age (hours)", minval = 1, group = G_ADVISOR, tooltip = "EngineConfig: gex.maxAgeHours = 30")
+
 // ---- [Relay] (Agent 04, tasks 04.2/04.3; docs/v6/RELAY_SETUP.md). R5 / AP-9: the secret and the account
 // names are typed by the owner in the Settings dialog ONLY; defaults are placeholders, both inputs are
 // display.none (never in the status line / Data Window) and never plotted or logged (75_payload masks them).
 i_relay          = input.string("CROSSTRADE", "relay", options = ["CROSSTRADE", "PICKMYTRADE", "TRADERSPOST"], group = G_RELAY, tooltip = "Payload format (PLATFORM_FACTS C3). CROSSTRADE = default: Tradovate-native OSO bracket + strategy sync with out_of_sync=flatten. The others are documented fallbacks only.")
-i_relaySecret    = input.string("<RELAY_SECRET>", "relay secret (CrossTrade key / PickMyTrade token)", group = G_RELAY, display = display.none, tooltip = "CrossTrade: My Account secret (no spaces). PickMyTrade: token. TradersPost: unused (its secret is in the webhook address). While this is the placeholder, every payload is a DRY RUN the relay rejects.")
+i_relaySecret    = input.string("<RELAY_SECRET>", "relay secret (CrossTrade key / PickMyTrade token)", group = G_RELAY, display = display.none, tooltip = "CrossTrade: My Account secret (no spaces). PickMyTrade: token. TradersPost: its real secret is in the webhook address; type any word here to arm it. While this is the placeholder, every payload is a DRY RUN the relay rejects.")
 i_relayAccounts  = input.string("<ACCOUNT_1>", "accounts (comma list, exact Tradovate names)", group = G_RELAY, display = display.none, tooltip = "Comma list of the Lucid accounts this ONE strategy trades, e.g. two names separated by a comma. Same side, same qty on every account (I1). Never list an account another strategy/alert trades.")
 i_relaySymbol    = input.string("", "relay instrument (empty = chart symbol)", group = G_RELAY, tooltip = "Empty = CrossTrade: the chart ticker (MNQ1! accepted, resolved to the front month); PickMyTrade: the root (MNQ); TradersPost: the chart ticker, which MUST be a dated contract (e.g. MNQZ2026) - continuous symbols are not resolved there.")
 i_tradingEnabled = input.bool(false, "tradingEnabled (send LIVE payloads)", group = G_RELAY, tooltip = "OFF = every order alert carries a DRY RUN payload (key=<DRY_RUN>) that the relay rejects, so the alert log can be inspected safely (payload_check.py). ON + real secret = live orders.")

@@ -38,7 +38,7 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -c1-16 || sha256sum "$1" | cut -c1-
 if [ ! -f "$TV" ]; then
   cat <<EOF
 ⛔ OWNER-ACTION OA-2 — $TV is missing, so the parity run cannot start.
-   Owner: TradingView → chart MNQ1! 5m with LucidICT_v6 → Strategy Tester → Custom date range
+   Owner: TradingView → chart MNQ1! 5m with LucidICT_v7 → Strategy Tester → Custom date range
    2026-09-21 00:00 → 2026-09-28 17:00 (chart time zone) → "List of trades" tab → export CSV →
    save as parity/tv_trades.csv, then re-run: tools/run_parity.sh --tv-tz <your chart tz>
    Full click-by-click: TRADINGVIEW_MIGRATION_MASTER_PROMPT_V6.txt Appendix D, OA-2.
@@ -50,7 +50,7 @@ fi
 echo "== inputs"
 echo "java_signals.csv  sha256[:16] $(sha "$JAVA")  rows $(( $(wc -l < "$JAVA") - 1 ))"
 echo "tv_trades.csv     sha256[:16] $(sha "$TV")  rows $(( $(wc -l < "$TV") - 1 ))  (chart tz $TV_TZ)"
-DIST_ID="$(sed -n '2p' pine/dist/LucidICT_v6.pine | sed -E 's/.*src-sha256 ([0-9a-f]+).*/\1/')"
+DIST_ID="$(sed -n '2p' pine/dist/LucidICT_v7.pine | sed -E 's/.*src-sha256 ([0-9a-f]+).*/\1/')"
 
 DRIFT=""
 for sym in mnq mes; do

@@ -19,7 +19,7 @@ import pine_lint  # noqa: E402
 
 SRC75 = os.path.join(REPO, "pine", "src", "75_payload.pine")
 SRC10 = os.path.join(REPO, "pine", "src", "10_inputs.pine")
-DIST = os.path.join(REPO, "pine", "dist", "LucidICT_v6.pine")
+DIST = os.path.join(REPO, "pine", "dist", "LucidICT_v7.pine")
 BID = "f1a1f130f92a25ee"
 
 
@@ -85,7 +85,7 @@ class CrossTradeTest(unittest.TestCase):
 
     def test_pine_bracket_builder_has_no_order_foundation(self):
         src = slurp(SRC75)
-        body = src[src.index('e.kind == "BRACKET"'):src.index("    else\n", src.index('e.kind == "BRACKET"'))]
+        body = src[src.index('e.kind == "BRACKET"'):src.index("    else if e.kind", src.index('e.kind == "BRACKET"') + 20)]
         for f in ("action", "qty", "order_type", "tif", "take_profit", "stop_loss", "flatten_first"):
             self.assertNotIn('ctLine("{}"'.format(f), body, f)
         self.assertIn('ctLine("strategy_exit_block", "true")', body)
@@ -108,8 +108,8 @@ class CrossTradeTest(unittest.TestCase):
 
     def test_parses_alert_log_and_pine_logs_forms(self):
         txt = pc.ct_text(pc.ct_fields("ENTRY", 1, 2, 100.00, 110.00, build_id=BID))
-        collapsed = "2026-11-05 10:00 LucidICT_v6 alert: " + txt.replace("\n", " ")
-        logs = "[LucidICT_v6-{}-ENTRY why=OTE]\n".format(BID) + txt
+        collapsed = "2026-11-05 10:00 LucidICT_v7 alert: " + txt.replace("\n", " ")
+        logs = "[LucidICT_v7-{}-ENTRY why=OTE]\n".format(BID) + txt
         both = collapsed + "\n" + logs + "\n" + pc.ct_text(pc.ct_fields("FLATTEN", 1, 2, build_id=BID))
         res = pc.check_text(both, cap=5, build_id=BID)
         self.assertEqual([r.label for r in res], ["crosstrade ENTRY", "crosstrade ENTRY", "crosstrade FLATTEN"])
@@ -125,6 +125,44 @@ class CrossTradeTest(unittest.TestCase):
         os.unlink(fh.name)
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertNotIn(sec, buf.getvalue())
+
+
+class LimitModeTest(unittest.TestCase):
+    def limit(self, **over):
+        f = dict(pc.ct_fields("LIMIT", 1, 3, 90.0, 110.0, sec="<DRY_RUN>", build_id=BID, limit=100.0))
+        f.update(over)
+        return [(k, v) for k, v in f.items() if v is not None]
+
+    def test_dry_run_limit_and_cancel_pass(self):
+        self.assertTrue(one(self.limit()).ok, one(self.limit()).errors)
+        for kind in ("CANCEL", "LIMIT_FILL"):
+            r = one(pc.ct_fields(kind, 1, 3, sec="<DRY_RUN>", build_id=BID))
+            self.assertTrue(r.ok, r.errors)
+
+    def test_real_key_always_fails(self):
+        for kind in pc.NEVER_LIVE:
+            f = pc.ct_fields(kind, 1, 3, 90.0, 110.0, sec="Ab12Cd34Ef56", accounts="ACC1", build_id=BID, limit=100.0)  # fake  secret-scan: allow
+            r = one(f)
+            self.assertTrue(any("must stay a DRY RUN" in e for e in r.errors), kind)
+
+    def test_bad_limits_fail(self):
+        for over in ({"stop_loss": None}, {"take_profit": None}, {"limit_price": "111.00"}, {"limit_price": "-10 ticks"},
+                     {"cancel_after": "181"}, {"cancel_after": None}, {"order_id": None}, {"qty": "6"}, {"order_type": "MARKET"},
+                     {"flatten_first": "true"}, {"sync_strategy": "true"}, {"instrument": "MES1!"}):
+            self.assertFalse(one(self.limit(**over)).ok, over)
+
+    def test_cancelorders_is_refused(self):
+        f = dict(pc.ct_fields("CANCEL", 1, 3, sec="<DRY_RUN>", build_id=BID))
+        f["command"] = "CANCELORDERS"
+        self.assertFalse(one(list(f.items())).ok)
+
+    def test_traderspost_dry_run_has_no_ticker(self):
+        """Its secret is the webhook address, so the dry-run key cannot protect it: the message itself must be inert."""
+        src = slurp(SRC75)
+        body = src[src.index("tpPayload(OrderEvent e, bool live)"):src.index("relayPayload(")]
+        dry = body[body.index("if not live"):body.index("else if e.kind")]
+        self.assertIn('"note"', dry)
+        self.assertNotIn("+ tk", dry)
 
 
 class FallbackJsonTest(unittest.TestCase):
@@ -150,7 +188,7 @@ class PineSourceTest(unittest.TestCase):
         pine_keys = set(re.findall(r'ctLine\("([a-z_]+)"', body))
         py_keys = set()
         for kind in pc.KINDS:
-            py_keys |= {k for k, _ in pc.ct_fields(kind, 1, 1, 1.0, 2.0)}
+            py_keys |= {k for k, _ in pc.ct_fields(kind, 1, 1, 1.0, 2.0, limit=1.5)}
         self.assertEqual(pine_keys, py_keys)
         self.assertIn('ctLine("strategy_exit_block", "true")', body)
         self.assertIn('ctLine("command", "FLATTEN")', body)
@@ -205,7 +243,7 @@ class LintL10Test(unittest.TestCase):
         ok, res = pine_lint.lint_text(slurp(DIST))
         l10 = [x for x in res if x[0].startswith("L10")][0]
         self.assertTrue(l10[1], l10[2])
-        self.assertIn("6 order call(s)", l10[2])
+        self.assertIn("8 order call(s)", l10[2])
 
 
 if __name__ == "__main__":
