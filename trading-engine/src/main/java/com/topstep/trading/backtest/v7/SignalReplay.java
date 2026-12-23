@@ -16,6 +16,7 @@ import com.topstep.trading.execution.ExecutionEngine;
 import com.topstep.trading.risk.LiveRiskPath;
 import com.topstep.trading.risk.PropFirmRiskEngine;
 import com.topstep.trading.strategy.DefaultStrategyContext;
+import com.topstep.trading.strategy.TradingSessionCalendar;
 import com.topstep.trading.strategy.session.SessionClassifier;
 import com.topstep.trading.strategy.stdvote.ScalpConfig;
 import com.topstep.trading.strategy.stdvote.SetupContext;
@@ -130,14 +131,19 @@ final class SignalReplay {
         });
         StdvOteRunnerStrategy strategy = new StdvOteRunnerStrategy(bars.root, smt.root, bus);
         strategy.initialize();
+        restateDailyCloses(warm, seg);
         int day = Integer.MIN_VALUE;
         for (int i = warm; i < to; i++) {
             at[0] = i;
             Candle c = bars.candle(i, bars.shift(bars.seg[i], seg));
             // Both feeds are open-stamped, so an SMT bar with the same stamp closed at the same moment.
             for (; si < smt.n && smt.ts[si] <= bars.ts[i]; si++) {
-                strategy.onCandle(smt.candle(si, smt.shift(smt.seg[si], smtSeg)), context);
+                Candle other = smt.candle(si, smt.shift(smt.seg[si], smtSeg));
+                chain.onCandle(other);
+                strategy.onCandle(other, context);
             }
+            // Advisors see every completed bar before the decision on it, as the live runner feeds them.
+            chain.onCandle(c);
             if (bars.day[i] != day) {
                 day = bars.day[i];
                 freshDay(account, LocalDate.ofEpochDay(day));
@@ -166,6 +172,21 @@ final class SignalReplay {
             }
         }
         strategy.shutdown();
+    }
+
+    /**
+     * Advisors keep daily history (the trend advisor: closes of completed days) across rolls. Before a
+     * contract's bars are fed, every earlier day's close is restated on that contract's price scale, as
+     * the contract's own history would show it. Otherwise a roll gap would sit in the history as a move.
+     * Only bars before {@code warm} are used, so nothing here is later than the first bar fed next.
+     */
+    private void restateDailyCloses(int warm, int seg) {
+        int day = Integer.MIN_VALUE;
+        for (int i = warm - 1; i >= 0; i--) {
+            if (bars.day[i] == day || TradingSessionCalendar.inMaintenanceBreak(bars.time(i))) continue;
+            day = bars.day[i];
+            chain.onCandle(bars.candle(i, bars.shift(bars.seg[i], seg)));
+        }
     }
 
     /** Realized P&L to 0 and balance = high-water mark: full daily and total loss room, nothing carried over. */

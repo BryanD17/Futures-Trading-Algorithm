@@ -167,13 +167,15 @@ final class Report {
 
     private void advisors(StringBuilder m) {
         if (opt.scenarios().isEmpty()) return;
-        m.append("\n## Advisors\n\nEach scenario ran on the same setups as the plain strategy. SHADOW never changes a trade.\n\n")
-                .append("| scenario | setups any advisor answered | skipped | sized down | target pulled in |\n|---|--:|--:|--:|--:|\n");
+        m.append("\n## Advisors\n\nEach scenario ran on the same setups as the plain strategy. SHADOW never changes a trade.")
+                .append(" An advisor without data for a setup (missing, stale, still warming up) passes it unchanged.\n\n")
+                .append("| scenario | setups an advisor had data for | skipped | sized down | target pulled in |\n|---|--:|--:|--:|--:|\n");
         for (SignalReplay.Scenario s : opt.scenarios()) {
             int answered = 0, skipped = 0, smaller = 0, closer = 0;
             for (Setup x : replay.setups()) {
                 AdvisorChain.Result r = x.advice.get(s.label());
-                if (!r.advices().isEmpty()) answered++;
+                if (r.advices().stream().anyMatch(a -> !a.features().isEmpty() || a.skip() || a.sizeMultiplier() < 1
+                        || !Double.isNaN(a.targetOverride()))) answered++;
                 if (r.skip()) skipped++;
                 if (r.sizeMultiplier() < 1) smaller++;
                 if (!Double.isNaN(r.target())) closer++;
@@ -181,7 +183,8 @@ final class Report {
             m.append("| ").append(s.label()).append(" | ").append(answered).append(" | ").append(skipped).append(" | ")
                     .append(smaller).append(" | ").append(closer).append(" |\n");
             if (answered == 0 && !replay.setups().isEmpty()) {
-                m.append("\nNo advisor answered for ").append(s.label()).append(": it is not in this build, so its rows equal the plain strategy.\n\n");
+                m.append("\n**No advisor had data for ").append(s.label()).append(" (not in this build, or no historical data for these dates):")
+                        .append(" its rows equal the plain strategy and say nothing about the advisor.**\n\n");
             }
         }
     }

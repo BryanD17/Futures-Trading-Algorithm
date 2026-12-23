@@ -104,6 +104,39 @@ class V7BacktestTest {
         assertThat(System.getProperty("advisor.trend.mode")).as("modes are restored").isNull();
     }
 
+    @Test
+    void theRealTrendAdvisorIsFedAndSeesOnlyCompletedDays() throws IOException {
+        System.setProperty("trend.emaDays", "2"); // the tape has 6 days; the default of 20 would never warm up
+        try {
+            V7Backtest.Run r = run(new AdvisorChain(List.of(new com.topstep.trading.advice.TrendAdvisor())), "--advisors", "trend=SHADOW");
+            BarSeries b = r.bars();
+            for (Setup s : r.replay().setups()) {
+                // Worked out again here from the bars of EARLIER trading days only: close of each day = its last bar before 17:00 ET.
+                List<Double> closes = new ArrayList<>();
+                for (int i = 0; i < b.n && b.day[i] < b.day[s.bar]; i++) {
+                    boolean last = b.day[i + 1] != b.day[i] || b.time(i + 1).atZone(com.topstep.trading.strategy.session.SessionClassifier.ET).getHour() == 17;
+                    if (last && b.time(i).atZone(com.topstep.trading.strategy.session.SessionClassifier.ET).getHour() != 17) closes.add(b.close[i]);
+                }
+                assertThat(closes.size()).isGreaterThanOrEqualTo(2);
+                double ema = (closes.get(0) + closes.get(1)) / 2;
+                for (double c : closes.subList(2, closes.size())) ema += 2.0 / 3 * (c - ema);
+                assertThat(s.advice.get("trend=SHADOW").features().get("trend.dailySign")).as("setup at %s", b.time(s.bar))
+                        .isEqualTo(Math.signum(closes.get(closes.size() - 1) - ema));
+            }
+            assertThat(r.report().markdown()).contains("| trend=SHADOW | 8 | 0 | 0 | 0 |");
+        } finally {
+            System.clearProperty("trend.emaDays");
+        }
+    }
+
+    @Test
+    void anAdvisorWithoutDataIsReportedAsSuch() throws IOException {
+        // Default 20-day EMA on a 6-day tape: the advisor answers "warm-up" every time. That is not a test of the advisor.
+        V7Backtest.Run r = run(new AdvisorChain(List.of(new com.topstep.trading.advice.TrendAdvisor())), "--advisors", "trend=ACTIVE");
+        assertThat(r.report().markdown()).contains("| trend=ACTIVE | 0 | 0 | 0 | 0 |").contains("No advisor had data for trend=ACTIVE");
+        assertThat(trades(r, "trend=ACTIVE")).isEqualTo(trades(r, ""));
+    }
+
     private static String trades(V7Backtest.Run r, String advisors) {
         StringBuilder s = new StringBuilder();
         r.results().forEach((v, x) -> {
@@ -130,6 +163,35 @@ class V7BacktestTest {
             assertThat(Math.abs(x.snap.finalTarget() - x.snap.entry())).isLessThan(500);
         }
         assertThat(s.size()).isGreaterThan(5);
+    }
+
+    @Test
+    void advisorsNeverGetABarLaterThanTheDecisionAndGetOldDaysOnTheNewContractsScale() throws IOException {
+        long roll = Instant.parse("2026-09-27T22:00:00Z").getEpochSecond();
+        BarSeries mnq = BarSeries.build("MNQ", rolled("MNQ", roll, 700));
+        BarSeries mes = BarSeries.build("MES", rolled("MES", roll, 50));
+        List<com.topstep.trading.domain.Candle> fed = new ArrayList<>();
+        List<String> late = new ArrayList<>();
+        int[] asked = {0};
+        AdvisorChain spy = new AdvisorChain(List.of(new SignalAdvisor() {
+            @Override public String name() { return "trend"; }
+            @Override public void onCandle(com.topstep.trading.domain.Candle c) { fed.add(c); }
+            @Override public Advice advise(SetupSnapshot s) {
+                asked[0]++;
+                Instant newest = fed.get(fed.size() - 1).getTimestamp();
+                if (!newest.equals(s.decisionTime())) late.add(s.decisionTime() + " saw " + newest);
+                return Advice.pass("trend", "", Map.of());
+            }
+        }));
+        // No strategy warm-up after the roll, so only the restated daily closes carry history across it.
+        new SignalReplay(mnq, mes, 0, 90, spy, List.of(SignalReplay.Scenario.parse("trend=SHADOW"))).run();
+        assertThat(asked[0]).isGreaterThan(5);
+        assertThat(late).as("the newest bar an advisor holds is the deciding bar").isEmpty();
+        // Friday's last bar before the 17:00 ET break, as fed the first time and as restated for the new contract.
+        int friday = mnq.firstAtOrAfter(Instant.parse("2026-09-25T21:00:00Z").getEpochSecond()) - 1;
+        double gap = mnq.shift(0, 1);
+        assertThat(fed.stream().filter(c -> c.getSymbol().equals("MNQ") && c.getTimestamp().equals(mnq.time(friday))).map(c -> c.getClose()))
+                .containsExactly(mnq.close[friday], mnq.close[friday] + gap);
     }
 
     private static List<BarFiles.Raw> rolled(String root, long roll, double gap) throws IOException {

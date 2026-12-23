@@ -102,7 +102,7 @@ public final class V7Backtest {
             // The engine prints several lines per bar; over years of bars that is all noise.
             silenceLogs();
             System.setOut(new PrintStream(OutputStream.nullOutputStream()));
-            run = run(opt, Advisors.defaultChain());
+            run = run(opt, chain(opt.scenarios()));
         } catch (IllegalArgumentException | IOException e) {
             System.setOut(console);
             System.err.println("ERROR: " + e.getMessage() + "\n\n" + USAGE);
@@ -117,6 +117,29 @@ public final class V7Backtest {
         console.printf(Locale.ROOT, "%n%,d bars fed, %.1f ms per 1,000 bars, %.1f s in total%n", run.replay().barsFed(), msPer1k,
                 (System.nanoTime() - t0) / 1e9);
         console.println("Wrote report.md, trades.csv and setups.csv to " + opt.out().toAbsolutePath());
+    }
+
+    /**
+     * Some advisors load their data file when they are built, and only if their mode is not OFF (GexAdvisor).
+     * So the chain is built with every advisor a scenario names switched to SHADOW; the modes are put back at once.
+     */
+    private static AdvisorChain chain(List<SignalReplay.Scenario> scenarios) {
+        Map<String, String> before = new LinkedHashMap<>();
+        for (SignalReplay.Scenario s : scenarios) {
+            for (String name : s.modes().keySet()) {
+                String key = "advisor." + name + ".mode";
+                if (before.containsKey(key)) continue;
+                before.put(key, System.getProperty(key));
+                if (System.getProperty(key) == null) System.setProperty(key, "SHADOW");
+            }
+        }
+        try {
+            return Advisors.defaultChain();
+        } finally {
+            before.forEach((k, v) -> {
+                if (v == null) System.clearProperty(k);
+            });
+        }
     }
 
     static Run run(Options opt, AdvisorChain chain) throws IOException {
