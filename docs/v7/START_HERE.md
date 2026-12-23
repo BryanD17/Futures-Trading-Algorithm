@@ -3,13 +3,21 @@
 The program on your Mac watches MNQ, MES and MGC and trades MNQ and MGC on your **Topstep practice account** through
 the TopstepX API. TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
 
-**Nothing here is proven to make money.** See "What is unproven" before you use anything but a practice account.
+**The strategy lost money in its most recent tests, so this is for a practice account only.** On TradingView, 1 Nov to
+22 Dec 2026, one micro contract, commission included, account loss limit off: entry at market -$1,942 (54 trades), one
+limit order -$1,778 (43 trades), the ladder -$2,108 (84 fills). Nothing here is proven to make money; see "What is unproven".
+
+Words used below: a *limit* is an order that waits at a price; the *ladder* is up to three such orders at different prices
+for one trade; a *stop* is the order that closes a losing trade; *ET* and *CT* are New York and Chicago time.
 
 ## Once
 
-1. Install Java 21 and Node 20 or newer.
-2. Get a TopstepX API key and save your login in `~/.topstep/credentials.properties`.
-   Both steps click by click: [TOPSTEP_SETUP.md](TOPSTEP_SETUP.md), sections 1 to 3.
+Every command is typed into the app **Terminal** (Applications > Utilities), after going to the project folder (the one
+that contains `gradlew`). For example, if it is in your home folder: `cd ~/futures-trading-algorithm`
+
+1. Install Java 21 and Node 20 or newer (two free programs the engine and the dashboard run on).
+2. Get a TopstepX API key ($29 a month) and save your login in `~/.topstep/credentials.properties`.
+   Steps 1 and 2 click by click: [TOPSTEP_SETUP.md](TOPSTEP_SETUP.md), sections 1 to 3.
 3. In the project folder, copy the practice settings:
    ```bash
    mkdir -p ~/topstep-trading
@@ -21,7 +29,9 @@ These settings only accept an account that TopstepX itself reports as a practice
 ## Every trading day
 
 1. VPN off, Mac plugged in, lid open. Do not run on days when the market closes early.
-2. **Gamma levels**, before 09:30 ET. Without them, that check passes every trade. With no data vendor, type the numbers in:
+2. **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
+   09:30 ET. Optional: without them, that check passes every trade. If you have no paid data source, type in the numbers
+   you read from a gamma chart (`+1` = net gamma positive, `-1` = negative):
    ```bash
    python3 tools/gex_fetch.py --enter NDX <index price> <MNQ price at that moment> <+1 or -1> <call wall> <put wall> <flip>
    ```
@@ -63,9 +73,9 @@ Then look at TopstepX: no position and no working orders. Closing the window alo
 
 ## Order flow: check the direction first
 
-Order flow starts in `SHADOW`: it is logged and changes nothing. TopstepX does not document whether its buy/sell flag means what
-we assume. Look for `aggressor check MNQ` in window 1. Only after 60% or more on two different days change
-`advisor.orderflow.mode` to `ACTIVE`; if it says `INVERTED`, leave it. Steps: [ORDER_FLOW.md](ORDER_FLOW.md).
+Order flow (who is pushing harder, buyers or sellers) starts in `SHADOW`: it is logged and changes nothing. TopstepX does
+not document whether its buy/sell flag means what we assume. Look for `aggressor check MNQ` in window 1. Only after 60% or more on two different days change
+`advisor.orderflow.mode` to `ACTIVE` in `~/topstep-trading/engine.properties` and start again; if it says `INVERTED`, leave it. Steps: [ORDER_FLOW.md](ORDER_FLOW.md).
 
 ## Limits you must know
 
@@ -78,7 +88,8 @@ we assume. Look for `aggressor check MNQ` in window 1. Only after 60% or more on
 
 ## What is unproven
 
-- That it makes money. The repo holds one week of data, far too little. Buy history and run the [backtest](BACKTEST.md) first.
+- That it makes money. The TradingView tests above lost money in all three entry styles. The repo's own data is one week,
+  far too little. Buy history and run the [backtest](BACKTEST.md) before trusting it with anything but a practice account.
 - That the news, trend, gamma and order-flow checks help. They can only skip a trade, shrink it or take profit earlier.
 - Real TopstepX behaviour. All tests use a fake broker on the build machine. Watch the first trades from start to finish.
 - The Lucid copier is **off**. Read [LUCID_FOLLOWER.md](LUCID_FOLLOWER.md) and get Topstep's and Lucid's written answers before using it.
