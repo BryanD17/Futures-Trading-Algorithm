@@ -44,7 +44,7 @@ These settings only accept an account that TopstepX itself reports as a practice
    ```
    Open http://localhost:3000, press **Start LIVE**, confirm. Loading takes a few minutes.
 5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES`. A line
-   `!! DATA MISSING for ...` names the checks that will do nothing today. `model` is listed as missing until that part is merged.
+   `!! DATA MISSING for ...` names the checks that will do nothing today. `model` is listed as missing until you train one ([MODEL.md](MODEL.md)).
 
 ## What a trade looks like in window 1
 
