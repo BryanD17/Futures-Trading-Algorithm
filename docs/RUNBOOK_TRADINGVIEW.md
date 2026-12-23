@@ -1,9 +1,13 @@
-# RUNBOOK — LucidICT V6 on TradingView → CrossTrade → Lucid (Tradovate)
+# RUNBOOK — LucidICT V7 on TradingView → CrossTrade → Lucid (Tradovate)
 
 Written by Fable Agent 08, 2026-11-05 (draft; final sign-off waits on Agents 06/07). For the owner, to be
 run **alone**. Every time is **ET (CT)**; your chart is CT = ET − 1 h. Nothing here is from memory: venue
 rules cite `docs/LUCID_RULES.md` (LR §), TradingView/relay facts cite `docs/PLATFORM_FACTS.md` (PF §),
 payloads and failure handling cite `docs/v6/RELAY_SETUP.md` (RS §).
+
+**V7 (2026-12-22):** paste `pine/dist/LucidICT_v7.pine`. With default inputs it trades like V6. The new entry
+modes, the size advisors and the Premium build are in **§12**. `LucidICT_v6.pine` stays in the repo unchanged
+as the fallback. Where §1–§11 say `LucidICT_v6`, the V7 name is `LucidICT_v7`, also in `strategy_tag`.
 
 Predecessor: `docs/RUNBOOK_V5.md` (the Java engine trading Topstep) is **historical**. Topstep access was
 revoked 2026-11-05; the Java engine no longer trades — `LIVE` fails loud and the API returns 410 (§9).
@@ -57,7 +61,7 @@ Tick in order. Each line says where the exact clicks are.
       data = alerts ~10 min late = unacceptable.
 - [ ] S4 Chart: **MNQ1!** (CME), **5 minutes**, chart time zone America/Chicago (any is fine). One chart,
       one strategy, one alert — never a second chart with this strategy (I1).
-- [ ] S5 Paste `pine/dist/LucidICT_v6.pine` (OA-1 steps, master prompt Appendix D) → compiles with zero
+- [ ] S5 Paste `pine/dist/LucidICT_v7.pine` (OA-1 steps, master prompt Appendix D) → compiles with zero
       errors → note the 16-hex **BUILD_ID** on line 2.
 - [ ] S6 Inputs (gear → Inputs): leave every default. **[Account]** `Plan profile` = the plan you hold
       (`LUCID_FLEX_50K_EVAL` first; later `LUCID_FLEX_50K_FUNDED`). The profile sets the caps only
@@ -123,7 +127,7 @@ Use all three for a real emergency, in that order. Write the time (ET + CT) down
 Why: an alert is a **snapshot** of the script and its inputs at creation (PF A5). Editing the script, or
 any input, leaves the old alert firing the old code until you delete it.
 
-1. Fable merges the change; `pine/dist/LucidICT_v6.pine` line 2 shows a **new** BUILD_ID.
+1. Fable merges the change; `pine/dist/LucidICT_v7.pine` line 2 shows a **new** BUILD_ID.
 2. Pine Editor → open `LucidICT_v6` → select all → paste the new file → Save. Check zero errors.
 3. Re-check [Account]/[Relay] inputs (a paste keeps saved inputs, a fresh "Add to chart" does not).
 4. **Delete** the old alert. Create the ONE alert again (§3 S11) named with the new id.
@@ -185,7 +189,7 @@ Write every incident in `docs/v6/INCIDENTS.md` (date, ET/CT, what, which row, wh
 | regenerate the oracle signals from the real tape | `./gradlew :trading-engine:test --tests '*GoldenSignalExport*'` (JDK 21) | `parity/java_signals.csv`, `parity/bars_*.csv` |
 | parity vs your TradingView export | `tools/run_parity.sh --tv-tz America/Chicago` | `PARITY_REPORT.md` |
 | backtest / Monte Carlo on the Lucid profile | `docs/QUICK_START.md` → BACKTEST / SIM (defaults to `LUCID_FLEX_50K_EVAL`) | dashboard "Research mode" |
-| rebuild + lint the Pine file | `python3 tools/pine_build.py && python3 tools/pine_lint.py pine/dist/LucidICT_v6.pine` | `pine/dist/LucidICT_v6.pine` |
+| rebuild + lint the Pine file | `python3 tools/pine_build.py && python3 tools/pine_lint.py pine/dist/LucidICT_v7*.pine` | `pine/dist/LucidICT_v7.pine` + `LucidICT_v7_premium.pine` |
 | check a payload you copied from Pine Logs | `python3 tools/payload_check.py samples.txt --build-id <BUILD_ID>` | PASS/FAIL per field |
 
 ## 11. Monthly / recurring
@@ -196,6 +200,67 @@ Write every incident in `docs/v6/INCIDENTS.md` (date, ET/CT, what, which row, wh
   back to empty (chart symbol) after the roll; both changes = re-create the alert.
 - After every merged `pine/src` change: §6.
 - Keep `docs/LUCID_RULES.md` current: when Lucid changes a rule, Fable re-fetches (Agent 01 procedure).
+
+## 12. V7: entry modes, size advisors, Premium build
+
+### 12.1 ENTRY_MODE (Settings → Risk)
+
+| mode | what it does | relay |
+|---|---|---|
+| `MARKET_ON_CONFIRM` (default) | same as V6: market order at the confirmed 5m close | can go live (§7) |
+| `BROKER_LIMIT` | one resting limit at the planned entry price | **always DRY RUN** |
+| `LADDER_LIMIT` | up to 3 resting limits: near edge, planned line, far edge of the PD array, kept inside the OTE band. Default split 3/2/1 with 6 micros | **always DRY RUN** |
+
+The rungs of one ladder share one stop and one target (T1). Their summed risk never exceeds the normal budget
+(`riskPerTrade$`, soft daily loss room, MLL room), so a wide stop gives a smaller ladder, e.g. 1/1/1. A ladder counts
+as **one** of the daily entries, even when nothing fills. `ladder max micros` (6) replaces `max micros per trade` in
+this mode; the plan caps still apply. A rung closer than `minStopTicks` to the stop is dropped.
+
+Unfilled rungs are cancelled at the 5-minute close when: T1 or the stop was touched, the position closed, the bias
+flipped or price closed beyond the range, 90 minutes passed (`cancel unfilled limits after`), the soft daily stop or
+profit halt hit, or a no-entry / flatten / blackout window starts within the next bar. A filled part keeps its own
+stop and target.
+
+V7 sets its own test costs: $0.50 per contract per side ($1 round trip, as in the V6 export) and 1 tick of slippage on market
+and stop fills. V6 had no slippage, so compare V7 modes with each other, not with an old V6 result.
+
+When you compare modes in the Strategy Tester, use the same dates and inputs, and look at the number of trades as well:
+limits get better prices but miss trades that never come back. The tester fills a limit as soon as price touches it; a
+real order waits in a queue, so real results will be somewhat worse. Turn on `selfTest` and check the label is green.
+
+### 12.2 Why the limit modes cannot go live yet
+
+The code forces `key=<DRY_RUN>` in both limit modes, even with `tradingEnabled` ON (`relayLive()` in
+`pine/src/75_payload.pine`; `payload_check.py` fails a limit message with a real key). CrossTrade does accept limits on
+Tradovate: `order_type=LIMIT` + `limit_price`, an own `take_profit`/`stop_loss` bracket, an `order_id`, and
+`cancel_after` of 1 to 180 minutes. These points stop us (checked 2026-12-22):
+
+| gap | source |
+|---|---|
+| Pine sees a T1 or stop touch only at the 5m close, so the cancel can be up to 5 minutes late and a rung can fill after the trade is over | PINE_CONSTRAINTS C-08 |
+| `CANCELORDERS` clears every working order on the instrument and leaves the position open, so it can remove the stop of a rung that already filled. Only `CANCEL` by `order_id` is usable | https://crosstrade.io/docs/webhooks/commands/cancel-orders |
+| Nothing says how one `order_id` works when `account=` lists several accounts | https://crosstrade.io/docs/webhooks/commands/cancel-order |
+| Stop coverage is described per entry, "clamped to the live position"; two bracketed entries on one contract are not described | https://crosstrade.io/docs/tradovate/webhooks |
+| Strategy sync ignores working orders and is only checked when a message arrives. If the broker filled and TradingView did not (or the reverse), nothing corrects it until the next message, and `out_of_sync=flatten` could close a good rung | https://crosstrade.io/docs/webhooks/advanced-options/strategy-synchronization |
+
+To unlock it later: test these on a Tradovate practice account (three bracketed limits, one filled, cancel the rest by
+`order_id`, check that the filled one keeps its stop; the same with two accounts), then change `relayLive()` in a reviewed PR.
+
+### 12.3 Advisors (they can only make a trade smaller, never below 1 micro)
+
+- **Daily trend** `OFF` / `SHADOW` / `ACTIVE`: yesterday's close against its 20-day EMA. ACTIVE halves trades against it.
+  SHADOW only writes to Pine Logs.
+- **Gamma (typed in by you)**: regime, call wall, put wall in points of this chart, and `gamma read at`. NEGATIVE halves the
+  size. The walls are only drawn. Everything is ignored before `gamma read at` and 30 hours after it, so **set that time
+  each time you update the levels**, otherwise nothing shows.
+- **News** stays the `manualBlackout` input: Pine cannot fetch a calendar.
+- Any change on a live alert means deleting and re-creating the alert (§6).
+
+### 12.4 Premium build (order flow)
+
+`pine/dist/LucidICT_v7_premium.pine` adds one input group: order flow `OFF` / `SHADOW` / `ACTIVE`, which halves the size when the
+signal bar's volume delta opposes the trade. It uses `request.footprint()`, which needs TradingView **Premium or Ultimate**
+(https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/). On a lower plan use the normal file. Never run both.
 
 ---
 Cold-read status (Agent 08 SUCCESS): see master prompt Appendix A, A-08.

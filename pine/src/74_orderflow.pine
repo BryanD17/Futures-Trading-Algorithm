@@ -1,0 +1,10 @@
+// =============================================================================
+// 74_orderflow — NORMAL build: no order flow. request.footprint() needs TradingView Premium or Ultimate and
+// does not work on lower plans, so the real version lives in pine/src/premium/74_orderflow.pine and is
+// only compiled into pine/dist/LucidICT_v7_premium.pine (tools/pine_build.py --target premium).
+// =============================================================================
+orderFlowMult(int dir) =>
+    1.0
+
+orderFlowText() =>
+    "orderflow n/a"

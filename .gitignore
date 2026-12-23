@@ -37,6 +37,8 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 dist/
+# the generated Pine files are committed (the owner pastes them into TradingView)
+!pine/dist/
 dist-ssr/
 *.local
 

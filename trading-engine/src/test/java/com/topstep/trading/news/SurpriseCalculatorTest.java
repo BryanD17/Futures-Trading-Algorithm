@@ -65,6 +65,16 @@ class SurpriseCalculatorTest {
         }
 
         @Test
+        @DisplayName("The same 0.1 miss counts the same at every level (binary rounding)")
+        void roundingDoesNotDecideTheDirection() {
+            for (double forecast : new double[]{0.1, 0.2, 0.3, 0.4, 0.6}) {
+                EconomicRelease release = createRelease(createInflationEvent(forecast), Math.round(forecast * 10 + 1) / 10.0);
+                calculator.calculateSurprise(release);
+                assertThat(release.getSurpriseDirection()).isEqualTo(SurpriseDirection.BETTER_THAN_EXPECTED);
+            }
+        }
+
+        @Test
         @DisplayName("Handles missing forecast gracefully")
         void missingForecast() {
             EconomicEvent event = createInflationEvent(null);

@@ -17,6 +17,10 @@ plot(i_dbgOverlay and (coreSignalLong or coreSignalShort) ? sigEntryRef : na, "J
 plot(i_dbgOverlay and (coreSignalLong or coreSignalShort) ? sigStop : na, "Signal stop", color = color.new(color.red, 0), style = plot.style_cross, linewidth = 2)
 plot(i_dbgOverlay and (coreSignalLong or coreSignalShort) ? sigT1 : na, "Signal T1", color = color.new(color.green, 0), style = plot.style_cross, linewidth = 2)
 
+// V7 manual gamma walls: drawn when typed in and still fresh (72_advisors); never change a trade
+plot(i_gexCallWall > 0 and gammaFresh(time) ? i_gexCallWall : na, "Call wall", color = color.new(color.teal, 0), style = plot.style_linebr, linewidth = 2)
+plot(i_gexPutWall > 0 and gammaFresh(time) ? i_gexPutWall : na, "Put wall", color = color.new(color.maroon, 0), style = plot.style_linebr, linewidth = 2)
+
 var int dbgLastMssTs = na
 if i_dbgOverlay and barstate.isconfirmed
     int nr = raids.dbgT.size()
