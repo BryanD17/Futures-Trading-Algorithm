@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate relay payloads emitted by LucidICT_v6 (V6 Agent 04, task 04.5).
+"""Validate relay payloads emitted by LucidICT_v7 / v6 (V6 Agent 04, task 04.5).
 
     python3 tools/payload_check.py samples.txt [--relay CROSSTRADE] [--cap 5] [--build-id <hex16>] [--live]
     python3 tools/payload_check.py --sample            # print the reference payloads (placeholders only)
@@ -21,6 +21,10 @@ Checks field-by-field against docs/PLATFORM_FACTS.md (line numbers cited as PF:<
               prev_market_position != flat (PF:217-218) AND no action/qty/order_type/tif (a PLACE without its
               required foundation PF:139-140 cannot build an order), no take_profit/stop_loss/flatten_first.
     FLATTEN / SOFT_STOP  command=FLATTEN.
+    LIMIT / LIMIT_FILL / CANCEL (V7 limit modes, docs/RUNBOOK_TRADINGVIEW.md section 12): any key other than a
+              placeholder is an ERROR, because these modes are not allowed to trade. LIMIT = one Tradovate limit
+              with its own absolute stop + target, order_id and cancel_after; no flatten_first, no sync fields.
+              CANCEL names one order_id. LIMIT_FILL carries no command.
   PickMyTrade / TradersPost: entry carries sl+tp / stopLoss+takeProfit (I2) and quantity <= cap; the
   bracket-fill message is non-actionable (no token+data / no ticker).
 The secret is never printed (redacted). Exit 0 = all PASS, 1 = any FAIL, 2 = usage / nothing parsed.
@@ -31,13 +35,14 @@ import json
 import re
 import sys
 
-KINDS = ("ENTRY", "BRACKET", "FLATTEN", "SOFT_STOP")
+KINDS = ("ENTRY", "BRACKET", "FLATTEN", "SOFT_STOP", "LIMIT", "LIMIT_FILL", "CANCEL")
+NEVER_LIVE = ("LIMIT", "LIMIT_FILL", "CANCEL")
 CT_REQUIRED_PLACE = ("key", "command", "account", "instrument", "action", "qty", "order_type")  # PF:139-140
 CT_COMMANDS = {"place", "flatplace", "closeposition", "flatten", "flatteneverything", "reverse", "reverseposition",
                "cancel", "cancelorders", "cancelallorders", "change", "cancelreplace", "cancelandbracket"}  # PF:149-150
 CT_REJECTED = ("strategy_id", "append_atm", "oco_id", "stop_loss_stop", "stop_loss_limit", "custom_tag")  # PF:153-154
 PLACEHOLDER_KEYS = ("<RELAY_SECRET>", "<DRY_RUN>")
-TAG_RE = re.compile(r"^LucidICT_v6-([0-9a-f]{16}|[A-Za-z0-9]+)-(ENTRY|BRACKET|FLATTEN|SOFT_STOP)$")
+TAG_RE = re.compile(r"^LucidICT_v[67]-([0-9a-f]{16}|[A-Za-z0-9]+)-(ENTRY|BRACKET|FLATTEN|SOFT_STOP|LIMIT|LIMIT_FILL|CANCEL)$")
 PRICE_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 
@@ -45,12 +50,13 @@ PRICE_RE = re.compile(r"^\d+(?:\.\d+)?$")
 # Python mirror of ctPayload / pmtPayload / tpPayload in pine/src/75_payload.pine (field ORDER and
 # names; tools/tests/test_payload_check.py pins the CrossTrade field set to the Pine source).
 def ct_fields(kind, direction, qty, stop=None, tp=None, sec="<RELAY_SECRET>", accounts="<ACCOUNT_1>",
-              instrument="MNQ1!", build_id="<BUILD_ID>"):
+              instrument="MNQ1!", build_id="<BUILD_ID>",
+              limit=None, order_id="LV7-0-1", cancel_after=90):
     side = "BUY" if direction > 0 else "SELL"
     pos = "long" if direction > 0 else "short"
     head = [("key", sec)]
     acct = [("account", accounts), ("instrument", instrument)]
-    tail = [("strategy_tag", "LucidICT_v6-{}-{}".format(build_id, kind)), ("destination", "tradovate")]
+    tail = [("strategy_tag", "LucidICT_v7-{}-{}".format(build_id, kind)), ("destination", "tradovate")]
     if kind == "ENTRY":
         return head + [("command", "PLACE")] + acct + [
             ("action", side), ("qty", str(qty)), ("order_type", "MARKET"), ("tif", "DAY"),
@@ -62,6 +68,15 @@ def ct_fields(kind, direction, qty, stop=None, tp=None, sec="<RELAY_SECRET>", ac
         return head + [("command", "PLACE")] + acct + [
             ("sync_strategy", "true"), ("market_position", "flat"), ("prev_market_position", pos),
             ("target_quantity", "0"), ("out_of_sync", "flatten"), ("strategy_exit_block", "true")] + tail
+    if kind == "LIMIT":
+        return head + [("command", "PLACE")] + acct + [
+            ("action", side), ("qty", str(qty)), ("order_type", "LIMIT"), ("limit_price", "{:.2f}".format(limit)),
+            ("tif", "DAY"), ("take_profit", "{:.2f}".format(tp)), ("stop_loss", "{:.2f}".format(stop)),
+            ("order_id", order_id), ("cancel_after", str(cancel_after))] + tail
+    if kind == "CANCEL":
+        return head + [("command", "CANCEL"), ("account", accounts), ("order_id", order_id)] + tail
+    if kind == "LIMIT_FILL":
+        return head + tail
     return head + [("command", "FLATTEN")] + acct + tail
 
 
@@ -168,7 +183,7 @@ def check_crosstrade(fields, cap=None, build_id=None, live=False):
     kind = m.group(2) if m else ("FLATTEN" if d.get("command", "").lower() == "flatten" else "?")
     res.label = "crosstrade " + kind
     if not m:
-        res.errors.append("strategy_tag {!r} is not LucidICT_v6-<BUILD_ID>-<KIND> (D8)".format(tag))
+        res.errors.append("strategy_tag {!r} is not LucidICT_v7-<BUILD_ID>-<KIND> (D8)".format(tag))
     elif build_id and m.group(1) != build_id:
         res.errors.append("BUILD_ID {} != expected {} (stale alert: delete + re-create, PF:63-73)".format(m.group(1), build_id))
     sec = d.get("key", "")
@@ -180,6 +195,12 @@ def check_crosstrade(fields, cap=None, build_id=None, live=False):
         (res.errors if live else res.notes).append("DRY RUN key {} — relay rejects it (PF:142-143)".format(sec))
     if d.get("destination", "").lower() != "tradovate":
         res.errors.append("destination must be tradovate (PF:140-141), got {!r}".format(d.get("destination")))
+    if kind in NEVER_LIVE:
+        if sec not in PLACEHOLDER_KEYS:
+            res.errors.append("{} with a real key: the limit modes must stay a DRY RUN (runbook section 12)".format(kind))
+        check_limit(kind, d, cap, res)
+        res.notes.append("key=" + redact(sec))
+        return res
     cmd = d.get("command", "").lower()
     if cmd not in CT_COMMANDS:
         res.errors.append("command {!r} not supported on Tradovate (PF:149-152)".format(d.get("command")))
@@ -257,6 +278,45 @@ def check_crosstrade(fields, cap=None, build_id=None, live=False):
     return res
 
 
+def check_limit(kind, d, cap, res):
+    """V7 limit modes; the key rule is checked by the caller."""
+    cmd = d.get("command", "").lower()
+    if kind == "LIMIT_FILL":
+        for f in ("command", "action", "qty", "order_type"):
+            if f in d:
+                res.errors.append("LIMIT_FILL must not carry " + f)
+        return
+    if not re.match(r"^LV7-\d+-[123]$", d.get("order_id", "")):
+        res.errors.append("order_id {!r} is not LV7-<time>-<rung>".format(d.get("order_id")))
+    if not d.get("account"):
+        res.errors.append("account missing")
+    if kind == "CANCEL":
+        if cmd != "cancel":
+            res.errors.append("CANCEL must use command=CANCEL: CANCELORDERS would also remove working stops")
+        return
+    if cmd != "place" or d.get("order_type", "").upper() != "LIMIT":
+        res.errors.append("LIMIT must be command=PLACE, order_type=LIMIT")
+    for f in ("flatten_first", "sync_strategy", "out_of_sync"):
+        if f in d:
+            res.errors.append("LIMIT must not carry {} (it would act on the sibling rungs)".format(f))
+    if not re.match(r"^MNQ(1!|[FGHJKMNQUVXZ]\d{1,4}| \d\d-\d\d)$", d.get("instrument", "")):
+        res.errors.append("instrument {!r} is not on the MNQ root (I1)".format(d.get("instrument")))
+    _qty(d.get("qty", ""), cap, res)
+    ttl = d.get("cancel_after", "")
+    if not ttl.isdigit() or not 1 <= int(ttl) <= 180:
+        res.errors.append("cancel_after must be 1..180 minutes, got {!r}".format(ttl))
+    px = [d.get(k, "") for k in ("stop_loss", "limit_price", "take_profit")]
+    side = d.get("action", "").upper()
+    if side not in ("BUY", "SELL"):
+        res.errors.append("action {!r} not BUY/SELL".format(d.get("action")))
+    if not all(PRICE_RE.match(x) for x in px):
+        res.errors.append("stop_loss, limit_price and take_profit must all be absolute prices (I2)")
+    else:
+        s, p, t = map(float, px)
+        if not (s < p < t if side == "BUY" else s > p > t):
+            res.errors.append("limit {} is not between stop {} and target {}".format(p, s, t))
+
+
 def check_json(obj, relay, cap=None):
     res = Result(relay.lower())
     if "__invalid__" in obj:
@@ -318,14 +378,16 @@ def samples(build_id="<BUILD_ID>"):
     return [("ENTRY (G1 SELL 3)", ct_text(ct_fields("ENTRY", -1, 3, 30674.00, 30558.00, build_id=build_id))),
             ("BRACKET fill (TV saw SL/T1)", ct_text(ct_fields("BRACKET", -1, 3, build_id=build_id))),
             ("FLATTEN 16:40 ET", ct_text(ct_fields("FLATTEN", -1, 3, build_id=build_id))),
-            ("SOFT_STOP", ct_text(ct_fields("SOFT_STOP", -1, 3, build_id=build_id)))]
+            ("SOFT_STOP", ct_text(ct_fields("SOFT_STOP", -1, 3, build_id=build_id))),
+            ("LIMIT rung (DRY RUN only)", ct_text(ct_fields("LIMIT", -1, 1, 30674.00, 30558.00, sec="<DRY_RUN>", build_id=build_id, limit=30634.00))),
+            ("CANCEL rung (DRY RUN only)", ct_text(ct_fields("CANCEL", -1, 1, sec="<DRY_RUN>", build_id=build_id)))]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("file", nargs="?")
     ap.add_argument("--relay", default="CROSSTRADE", choices=("CROSSTRADE", "PICKMYTRADE", "TRADERSPOST"))
-    ap.add_argument("--cap", type=int, default=5, help="max contracts per order (I4; default = max micros per trade 5)")
+    ap.add_argument("--cap", type=int, default=5, help="max contracts per order (I4; default = max micros per trade 5; use 6 for the ladder)")
     ap.add_argument("--build-id", help="expected BUILD_ID (dist line 2 src-sha256)")
     ap.add_argument("--live", action="store_true", help="placeholder / DRY RUN keys and accounts are errors")
     ap.add_argument("--sample", action="store_true", help="print the reference CrossTrade payloads")

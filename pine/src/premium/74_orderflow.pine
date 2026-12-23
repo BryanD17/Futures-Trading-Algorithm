@@ -1,0 +1,21 @@
+// =============================================================================
+// 74_orderflow — PREMIUM build only (replaces pine/src/74_orderflow.pine). One request.footprint() call per
+// script is allowed; it returns na when the bar has no footprint -> x1.0 (H2).
+// The delta is the whole confirmed 5m signal bar. The Java engine uses the last orderflow.windowSeconds of
+// ticks, which Pine cannot see, so the two will not always agree.
+// =============================================================================
+i_ofMode    = input.string("OFF", "order flow mode", options = ["OFF", "SHADOW", "ACTIVE"], group = G_ADVISOR, tooltip = "EngineConfig: advisor.orderflow.mode. SHADOW = log only. ACTIVE = smaller size when the signal bar's volume delta opposes the trade.")
+i_ofAgainst = input.float(0.5, "size x when delta opposes", minval = 0.1, maxval = 1.0, step = 0.1, group = G_ADVISOR, tooltip = "EngineConfig: orderflow.againstMultiplier = 0.5")
+i_ofTicks   = input.int(20, "footprint row height (ticks)", minval = 1, group = G_ADVISOR, tooltip = "ticks_per_row of request.footprint(). Does not change the bar's total delta.")
+
+footprint ofPrint = request.footprint(i_ofTicks)
+float     ofDelta = na(ofPrint) ? float(na) : ofPrint.delta()
+
+orderFlowAgainst(int dir) =>
+    not na(ofDelta) and ((dir > 0 and ofDelta < 0) or (dir < 0 and ofDelta > 0))
+
+orderFlowMult(int dir) =>
+    i_ofMode == "ACTIVE" and orderFlowAgainst(dir) ? i_ofAgainst : 1.0
+
+orderFlowText() =>
+    "orderflow " + i_ofMode + " delta " + str.tostring(ofDelta)
