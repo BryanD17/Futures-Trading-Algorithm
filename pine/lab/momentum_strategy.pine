@@ -1,0 +1,76 @@
+//@version=6
+// LucidMomentum - intraday momentum outside the "noise area", MNQ, 30-minute chart.
+// Idea: Zarattini, Aziz, Barbon, "Beat the Market" (2024). Rules written from the published description; no parameter was tuned here.
+//   noise band = the average move from the open at this time of day over the last 14 days
+//   10:00-15:30 ET, on each 30m close: above the band and above VWAP -> long; below the band and below VWAP -> short
+//   exit when a 30m close falls back inside (or through VWAP), and always at 16:00 ET. No overnight position.
+// It sends no alerts. Backtest and paper use only.
+strategy("LucidMomentum", overlay = true, process_orders_on_close = true, calc_on_every_tick = false, initial_capital = 50000, currency = currency.USD, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 0.5, slippage = 1, margin_long = 0, margin_short = 0, max_bars_back = 500)
+i_qty = input.int(1, "contracts", minval = 1, maxval = 5)
+i_days = input.int(14, "days in the noise band", minval = 5, maxval = 60)
+i_stopPct = input.float(1.5, "emergency stop (% from entry)", minval = 0.2, step = 0.1, tooltip = "Resting stop so no contract is ever unprotected. The normal exit is the 30m close back inside the band.")
+const string NY = "America/New_York"
+if barstate.isfirst and timeframe.period != "30"
+    runtime.error("LucidMomentum runs on a 30-minute chart.")
+int hm = hour(time, NY) * 60 + minute(time, NY)
+bool rth = hm >= 570 and hm < 960
+int slot = rth ? int((hm - 570) / 30) : -1
+var array<float> mv = array.new<float>(13 * 60, na)
+var int dayN = -1
+var float dayO = na
+var float prevC = na
+var float lastC = na
+var float vN = 0.0
+var float vD = 0.0
+float ub = na
+float lb = na
+float vw = na
+if barstate.isconfirmed and rth
+    if slot == 0
+        dayN += 1
+        prevC := lastC
+        dayO := open
+        vN := 0
+        vD := 0
+    vN += hlc3 * volume
+    vD += volume
+    vw := vD > 0 ? vN / vD : close
+    float sg = 0.0
+    int c = 0
+    for j = 0 to i_days - 1
+        float m = mv.get(slot * 60 + j)
+        if not na(m)
+            sg += m
+            c += 1
+    if c == i_days and not na(prevC)
+        sg /= i_days
+        ub := math.max(dayO, prevC) * (1 + sg)
+        lb := math.min(dayO, prevC) * (1 - sg)
+        int cur = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+        int want = cur
+        if slot == 12
+            want := 0
+        else if close > ub and close > vw
+            want := 1
+        else if close < lb and close < vw
+            want := -1
+        else if (cur > 0 and close < math.max(ub, vw)) or (cur < 0 and close > math.min(lb, vw))
+            want := 0
+        if want != cur
+            if want == 0
+                strategy.close_all(comment = slot == 12 ? "EOD" : "back inside")
+            else if want > 0
+                strategy.entry("L", strategy.long, qty = i_qty)
+                strategy.exit("LX", from_entry = "L", stop = close * (1 - i_stopPct / 100), comment_loss = "stop")
+            else
+                strategy.entry("S", strategy.short, qty = i_qty)
+                strategy.exit("SX", from_entry = "S", stop = close * (1 + i_stopPct / 100), comment_loss = "stop")
+    if slot == 12
+        lastC := close
+    mv.set(slot * 60 + dayN % i_days, math.abs(close / dayO - 1))
+// half days: the session ends before 16:00, so close on the first bar outside regular hours
+if barstate.isconfirmed and not rth and strategy.position_size != 0
+    strategy.close_all(comment = "session over")
+plot(ub, "upper noise band", color = color.new(color.teal, 0), style = plot.style_linebr)
+plot(lb, "lower noise band", color = color.new(color.red, 0), style = plot.style_linebr)
+plot(vw, "VWAP (RTH)", color = color.new(color.orange, 0), style = plot.style_linebr)
