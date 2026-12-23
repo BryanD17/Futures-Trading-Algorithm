@@ -9,7 +9,6 @@ import com.topstep.trading.execution.ExecutionEngine;
 import com.topstep.trading.follower.LeaderEvents;
 
 import java.util.function.ObjDoubleConsumer;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -34,18 +33,29 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
     private final ObjDoubleConsumer<String> positionClosedNotifier;
     /** V7: told only what the broker confirmed; its methods return at once and never throw. */
     private final Supplier<LeaderEvents> follower;
-    /** Books a close of ours that was executed although its answer was lost; false when there is none. */
-    private final Predicate<String> unansweredClose;
+    private final UnansweredCloses unansweredCloses;
+
+    /** A closing order of the engine that failed without an answer, but was executed. */
+    interface UnansweredCloses {
+        UnansweredCloses NONE = new UnansweredCloses() {
+            @Override public boolean bookIfFlat(String symbol) { return false; }
+            @Override public void bookReversed(BracketOrderManager.BracketOrder bracket) { }
+        };
+        /** The broker is flat. Books the close and releases the position; false when there is no such close. */
+        boolean bookIfFlat(String symbol);
+        /** The stop filled as well and the reversed position was closed: the close itself is still to be booked, if there is one. */
+        void bookReversed(BracketOrderManager.BracketOrder bracket);
+    }
 
     LiveBracketListener(AccountState accountState, ExecutionEngine executionEngine, EventBus eventBus,
                         ObjDoubleConsumer<String> positionClosedNotifier) {
-        this(accountState, executionEngine, eventBus, positionClosedNotifier, () -> LeaderEvents.NONE, symbol -> false);
+        this(accountState, executionEngine, eventBus, positionClosedNotifier, () -> LeaderEvents.NONE, UnansweredCloses.NONE);
     }
 
     LiveBracketListener(AccountState accountState, ExecutionEngine executionEngine, EventBus eventBus,
                         ObjDoubleConsumer<String> positionClosedNotifier, Supplier<LeaderEvents> follower,
-                        Predicate<String> unansweredClose) {
-        this.unansweredClose = unansweredClose;
+                        UnansweredCloses unansweredCloses) {
+        this.unansweredCloses = unansweredCloses;
         this.follower = follower;
         this.accountState = accountState;
         this.executionEngine = executionEngine;
@@ -178,6 +188,7 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         double pnl = -LiveEngineRunner.calculatePnl(bracket.symbol, bracket.entryPrice, price, quantity, bracket.entrySide);
         accountState.recordRealizedPnL(pnl);
         recordLiveTrade(bracket, price, quantity, pnl, "Reversed position closed", accountState.hasPosition(bracket.symbol));
+        unansweredCloses.bookReversed(bracket);
     }
 
     @Override
@@ -213,7 +224,7 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         String sym = bracket.symbol;
         follower.get().onClosed(sym, "broker flat");
         System.out.println("[BRACKET] Bracket canceled for " + sym + ": " + reason);
-        if (unansweredClose.test(sym)) return;
+        if (unansweredCloses.bookIfFlat(sym)) return;
         Position pos = accountState.getPosition(sym);
         boolean adopted = pos != null ? pos.isAdopted() : bracket.adopted;
         accountState.closePosition(sym);

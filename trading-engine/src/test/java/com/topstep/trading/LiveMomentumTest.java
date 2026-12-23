@@ -224,7 +224,7 @@ class LiveMomentumTest {
 
     @Test void aLongEntryGetsExactlyOneStopOfOneContractAndTheExitCancelsTheBracketAndCloses() throws Exception {
         start();
-        assertThat(text()).contains("strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock off, 14/14 days of history)")
+        assertThat(text()).contains("strategy   MOMENTUM (1 MNQ, stop 0.45% of price but at most $250, profit lock off, daily profit stop off, 14/14 days of history)")
                 .doesNotContain("NO TRADES");
         live(30, INSIDE);
         assertThat(broker.ops).as("10:00: inside the noise area").isEmpty();
@@ -421,6 +421,35 @@ class LiveMomentumTest {
         assertThat(runner.getAccountState().getCurrentBalance()).isEqualTo(broker.balance);
     }
 
+    @Test void aLostCloseFollowedByItsRestingStopIsBookedOnce() throws Exception {
+        openLong();
+        live(89, INSIDE);
+        broker.failMarket = 1;
+        unsettled(INSIDE, INSIDE, INSIDE);
+        broker.position = 0;   // executed although the call failed
+        broker.average = 0;
+        broker.cash += INSIDE;
+        broker.trade(29970);   // the stop fills at a flat broker: short 1
+        broker.deliver(null);
+        live(100, 29990);
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+        assertThat(markets()).containsExactly("MARKET BUY 1");
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(-144).isEqualTo(broker.cash * 2);
+        assertThat(runner.getAccountState().getTradesToday()).isEqualTo(1);
+    }
+
+    @Test void aCloseThatReallyFailedAddsNothingWhenTheStopFillsLater() throws Exception {
+        failingClose();
+        one(INSIDE);
+        broker.failMarket = 0;
+        broker.trade(29970);
+        settle();
+        reconcile();
+        live(100, 29990);
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo(-264).isEqualTo(broker.cash * 2);
+        assertThat(runner.getAccountState().getTradesToday()).isEqualTo(1);
+    }
+
     @Test void theReconciliationBooksALostCloseToo() throws Exception {
         openLong();
         live(89, INSIDE);
@@ -574,6 +603,144 @@ class LiveMomentumTest {
         live(100, 30200);
         assertThat(markets()).isEmpty();
         assertThat(text().split("PROFIT LOCK off today", -1)).hasSize(2);
+    }
+
+    // ── daily profit stop: $500 is 250 points here, so 30352 for a trade opened at 30102 ──
+
+    private void openLongWithStopAt(String dollars) throws Exception {
+        set("momentum.maxDailyProfit", dollars);
+        openLong();
+        live(70, 30110);
+    }
+
+    @Test void aTouchOfTheDailyProfitClosesOnceAndEndsTheDayUntilTomorrow() throws Exception {
+        openLongWithStopAt("500");
+        assertThat(text()).contains("daily profit stop $500");
+        one(30351.75, 30110, 30300);
+        assertThat(markets()).as("$499.50").isEmpty();
+        one(30352, 30290, 30320);      // inside a half hour, and price is lower again at its close
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        assertThat(runner.getAccountState().getRealizedPnL()).as("what the market gave").isEqualTo((30320 - 30102) * 2.0);
+        assertThat(text()).contains("DAILY PROFIT STOP: the day was up $500.00, limit $500.00: no more trades today");
+        live(390, 30600);
+        assertThat(entries()).hasSize(1);
+        assertThat(markets()).hasSize(1);
+        assertThat(flat()).isTrue();
+
+        minute = 1440;                 // the next day starts from zero
+        live(1470, 30600);
+        live(1500, 31500);
+        assertThat(broker.limits(OrderSide.BUY)).isEqualTo(1);
+        fill();
+        live(1510, 31600);
+        assertThat(broker.position).isEqualTo(1);
+    }
+
+    @Test void aDailyProfitThatIsNotReachedChangesNothing() throws Exception {
+        openLongWithStopAt("1550");
+        one(30876.75, 30110, 30300);   // $1549.50
+        live(360, 30300);
+        assertThat(markets()).as("closed at 15:30 as always").containsExactly("MARKET SELL 1");
+        assertThat(text()).doesNotContain("DAILY PROFIT STOP");
+    }
+
+    @Test void switchedOffTheDayGoesOn() throws Exception {
+        openLongWithStopAt("0");
+        assertThat(text()).contains("daily profit stop off");
+        one(32000, 30110, 30300);
+        live(360, 30300);
+        assertThat(markets()).containsExactly("MARKET SELL 1");
+        assertThat(runner.getAccountState().getRealizedPnL()).isEqualTo((30300 - 30102) * 2.0);
+        assertThat(text()).doesNotContain("DAILY PROFIT STOP");
+    }
+
+    @Test void closedAndOpenTradesAddUpToTheDailyProfit() throws Exception {
+        openLongWithStopAt("500");
+        live(80, 30252);
+        runner.flattenAllPositions("by hand");   // +$300
+        settle();
+        live(90, 30252);
+        fill();                                  // in again at 30254: $200 more is 30354
+        one(30353.75, 30240, 30300);
+        assertThat(markets()).hasSize(1);
+        one(30354, 30240, 30350);
+        assertThat(markets()).containsExactly("MARKET SELL 1", "MARKET SELL 1");
+        live(200, 30600);
+        assertThat(entries()).hasSize(2);
+    }
+
+    @Test void aShortReachesTheDailyProfitAtItsLow() throws Exception {
+        set("momentum.maxDailyProfit", "500");
+        start();
+        live(30, INSIDE);
+        live(60, BELOW);
+        fill();                                  // short at 29898
+        one(29900, 29648.25, 29700);
+        assertThat(markets()).isEmpty();
+        one(29700, 29648, 29700);
+        assertThat(markets()).containsExactly("MARKET BUY 1");
+    }
+
+    @Test void theProfitStopAndTheLockWorkTogetherWhicheverComesFirst() throws Exception {
+        set("momentum.profitLock", "true");
+        openLongWithStopAt("1000");
+        one(30460, 30110, 30300);
+        live(90, 30330);
+        assertThat(text()).contains("falls to 1.43 R");
+        one(30602, 30400, 30500);                // $1000 before the lock's floor
+        assertThat(markets()).hasSize(1);
+        assertThat(text()).contains("DAILY PROFIT STOP: the day").doesNotContain("PROFIT LOCK hit");
+        live(200, 30600);
+        assertThat(entries()).hasSize(1);
+    }
+
+    @Test void theLockStillEndsTheDayBeforeTheProfitStop() throws Exception {
+        set("momentum.profitLock", "true");
+        openLongWithStopAt("1000");
+        one(30460, 30110, 30300);
+        live(90, 30330);
+        one(30330, 30280, 30300);
+        assertThat(markets()).hasSize(1);
+        assertThat(text()).contains("PROFIT LOCK hit").doesNotContain("DAILY PROFIT STOP: the day");
+    }
+
+    @Test void aProfitStopWhoseCloseFailsKeepsTheStopAndRepeats() throws Exception {
+        openLongWithStopAt("500");
+        broker.failMarket = 1000;
+        one(30352, 30290, 30320);
+        live(95, 30310);                         // over a half hour that would keep the trade; settle() checks the stop
+        assertThat(broker.position).isEqualTo(1);
+        assertThat(broker.ops).noneMatch(o -> o.startsWith("CANCEL"));
+        broker.failMarket = 0;
+        one(30310);
+        assertThat(markets()).hasSize(1);
+        assertThat(flat()).isTrue();
+        live(200, 30600);
+        assertThat(entries()).hasSize(1);
+    }
+
+    @Test void aPositionThatTurnsUpAfterTheDayHasEndedIsClosed() throws Exception {
+        openLongWithStopAt("500");
+        one(30352, 30290, 30320);
+        broker.position = -1;
+        broker.average = 30320;
+        reconcile();
+        reconcile();
+        assertThat(enginePosition()).as("adopted").isEqualTo(-1);
+        one(30310);
+        assertThat(markets()).containsExactly("MARKET SELL 1", "MARKET BUY 1");
+        assertThat(flat()).as("%s", broker.ops).isTrue();
+    }
+
+    @Test void afterARestartDuringTheDayTheProfitStopCountsFromThere() throws Exception {
+        set("momentum.maxDailyProfit", "500");
+        broker.position = 1;
+        broker.average = 30102;
+        start(75, INSIDE, ABOVE, ABOVE);
+        one(30200);
+        assertThat(text()).contains("DAILY PROFIT STOP counts from now on");
+        one(30352, 30200, 30340);
+        assertThat(markets()).containsExactly("MARKET SELL 1");
     }
 
     // ── holidays ────────────────────────────────────────────────────────

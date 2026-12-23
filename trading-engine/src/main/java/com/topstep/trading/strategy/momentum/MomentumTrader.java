@@ -91,10 +91,15 @@ public final class MomentumTrader {
     private LocalDate blockedDayLogged;
     private LocalDate holidayLogged;
 
-    // ── daily profit lock (momentum.profitLock) ──
+    // ── what ends the day early: profit lock and daily profit stop ──
     private final boolean lockEnabled;
-    private LocalDate lockDay;
-    /** Null = off for {@link #lockDay}. */
+    /** $ of the day's result at which it ends; 0 = never. */
+    private final double maxDailyProfit;
+    /** The session these fields belong to. */
+    private LocalDate day;
+    /** Booked P&L when {@link #day} started. */
+    private double realizedAtStart;
+    /** Null = off for {@link #day}. */
     private ProfitLock lock;
     private boolean doneForDay;
     /** Today's result in R of the trades before the latest one. */
@@ -103,10 +108,14 @@ public final class MomentumTrader {
     private double riskUsd;
     private double realizedBefore;
 
-    /** @param profitLock {@code momentum.profitLock} */
-    public MomentumTrader(Engine engine, boolean profitLock) {
+    /**
+     * @param profitLock     {@code momentum.profitLock}
+     * @param maxDailyProfit {@code momentum.maxDailyProfit} in $, before fees (the engine does not track them); 0 = off
+     */
+    public MomentumTrader(Engine engine, boolean profitLock, double maxDailyProfit) {
         this.engine = engine;
         this.lockEnabled = profitLock;
+        this.maxDailyProfit = maxDailyProfit > 0 ? maxDailyProfit : 0;
     }
 
     public void seed(List<Candle> thirtyMinuteBars) { rules.seed(thirtyMinuteBars); }
@@ -120,7 +129,7 @@ public final class MomentumTrader {
         Instant t = c.getTimestamp();
         if (!engine.isLive(t)) return;
         if (isHoliday(t)) return;
-        if (closedByProfitLock(c, held, d != null)) return;
+        if (closedByDailyLimit(c, held, d != null)) return;
         boolean closedNow = d != null && engine.isLive(d.lastCandle()) && act(d, held, t);
         if (!closedNow) closeWhatIsLeft(t);
         enterOrWait(c);
@@ -128,69 +137,101 @@ public final class MomentumTrader {
 
     /** No trades on holidays and early-close days; whatever is open is closed at the first candle. */
     private boolean isHoliday(Instant t) {
-        LocalDate day = TradingSessionCalendar.sessionDate(t);
-        String name = UsMarketHolidays.nameOf(day);
+        LocalDate session = TradingSessionCalendar.sessionDate(t);
+        String name = UsMarketHolidays.nameOf(session);
         if (name == null) return false;
-        if (!day.equals(holidayLogged)) log("no trades on " + day + ": " + name);
-        holidayLogged = day;
+        if (!session.equals(holidayLogged)) log("no trades on " + session + ": " + name);
+        holidayLogged = session;
         wish = null;
         if (engine.position() != 0) engine.close("MOMENTUM: open on a holiday (" + name + ")");
         return true;
     }
 
-    /** Runs before the decision of the same candle, while a position that is about to be closed still counts as open. */
-    private boolean closedByProfitLock(Candle c, int held, boolean barCompleted) {
+    /**
+     * Profit lock and daily profit stop. Runs before the decision of the same candle, while a position that is about to
+     * be closed still counts as open.
+     *
+     * @return true when a close was sent
+     */
+    private boolean closedByDailyLimit(Candle c, int held, boolean barCompleted) {
+        if ((!lockEnabled && maxDailyProfit == 0) || !inSession(c.getTimestamp(), NoiseAreaMomentum.OPEN)) return false;
         ZonedDateTime t = c.getTimestamp().atZone(NoiseAreaMomentum.NEW_YORK);
-        if (!lockEnabled || t.toLocalTime().isBefore(NoiseAreaMomentum.OPEN) || !t.toLocalTime().isBefore(NoiseAreaMomentum.CLOSE)) return false;
-        if (!t.toLocalDate().equals(lockDay)) startLockDay(t);
-        if (lock == null || doneForDay) return false;
-        double before = lock.floor();
-        // Flat, the result cannot fall; it is looked at when the bar completes, when the last close is booked for sure.
-        boolean hit = held != 0 && lock.touched(dayR(held, held > 0 ? c.getLow() : c.getHigh()));
-        lock.saw(dayR(held, held > 0 ? c.getHigh() : c.getLow()));
-        if (!hit && barCompleted) hit = lock.barCompleted(dayR(held, c.getClose()));
-        if (lock.floor() != before && !Double.isNaN(lock.floor())) {
-            log(String.format(Locale.ROOT, "PROFIT LOCK: the day ends if its result falls to %.2f R", lock.floor()));
-        }
-        if (!hit) return false;
+        if (!t.toLocalDate().equals(day)) startDay(t);
+        if (doneForDay) return false;
+        double best = held > 0 ? c.getHigh() : c.getLow(), worst = held > 0 ? c.getLow() : c.getHigh();
+        String why = profitStop(held, best);
+        if (why == null) why = profitLock(held, best, worst, c.getClose(), barCompleted);
+        if (why == null) return false;
         doneForDay = true;
         wish = null;
-        log(String.format(Locale.ROOT, "PROFIT LOCK hit at %.2f R: no more trades today", lock.floor()));
+        log(why + ": no more trades today");
+        if (engine.entryResting()) engine.cancelEntry("the day has ended", c.getTimestamp());
         if (held == 0) return false;
         closing = held;
-        engine.close("MOMENTUM profit lock");
+        engine.close("MOMENTUM " + why);
         return true;
     }
 
-    /** A start after the first decision of the day may have missed trades, so the lock stays off until tomorrow. */
-    private void startLockDay(ZonedDateTime firstCandle) {
-        lockDay = firstCandle.toLocalDate();
+    /** Checked on every candle: it was tested as a touch, not at half hours. */
+    private String profitStop(int held, double best) {
+        double usd = engine.realizedPnl() - realizedAtStart + openUsd(held, best);
+        return maxDailyProfit == 0 || usd < maxDailyProfit ? null
+                : String.format(Locale.ROOT, "DAILY PROFIT STOP: the day was up $%.2f, limit $%.2f", usd, maxDailyProfit);
+    }
+
+    private String profitLock(int held, double best, double worst, double close, boolean barCompleted) {
+        if (lock == null) return null;
+        double before = lock.floor();
+        // Flat, the result cannot fall; it is looked at when the bar completes, when the last close is booked for sure.
+        boolean hit = held != 0 && lock.touched(dayR(held, worst));
+        lock.saw(dayR(held, best));
+        if (!hit && barCompleted) hit = lock.barCompleted(dayR(held, close));
+        if (lock.floor() != before && !Double.isNaN(lock.floor())) {
+            log(String.format(Locale.ROOT, "PROFIT LOCK: the day ends if its result falls to %.2f R", lock.floor()));
+        }
+        return hit ? String.format(Locale.ROOT, "PROFIT LOCK hit at %.2f R", lock.floor()) : null;
+    }
+
+    /** A start after the first decision of the day may have missed trades: the lock stays off until tomorrow, the stop counts from now. */
+    private void startDay(ZonedDateTime firstCandle) {
+        day = firstCandle.toLocalDate();
         doneForDay = false;
         earlierR = 0;
         riskUsd = 0;
-        realizedBefore = engine.realizedPnl();
+        realizedBefore = realizedAtStart = engine.realizedPnl();
         boolean complete = firstCandle.toLocalTime().isBefore(NoiseAreaMomentum.OPEN.plusMinutes(30));
-        lock = complete ? new ProfitLock() : null;
-        if (!complete) log("PROFIT LOCK off today: the engine started after 10:00 ET and does not know the day's earlier trades");
+        lock = lockEnabled && complete ? new ProfitLock() : null;
+        if (complete) return;
+        String late = "the engine started after 10:00 ET and does not know the day's earlier trades";
+        if (lockEnabled) log("PROFIT LOCK off today: " + late);
+        if (maxDailyProfit > 0) log("DAILY PROFIT STOP counts from now on: " + late);
+    }
+
+    private boolean dayEnded(Instant t) {
+        return doneForDay && t.atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate().equals(day);
     }
 
     /** Today's result in R with the open position valued at {@code price}. */
     private double dayR(int held, double price) {
-        double open = held == 0 ? 0 : held * (price - engine.entryPrice()) / TICK * TICK_VALUE;
-        return earlierR + (riskUsd > 0 ? (engine.realizedPnl() - realizedBefore + open) / riskUsd : 0);
+        return earlierR + (riskUsd > 0 ? (engine.realizedPnl() - realizedBefore + openUsd(held, price)) / riskUsd : 0);
+    }
+
+    /** One contract, valued at {@code price}. */
+    private double openUsd(int held, double price) {
+        return held == 0 ? 0 : held * (price - engine.entryPrice()) / TICK * TICK_VALUE;
     }
 
     /** @return true when a close was sent */
     private boolean act(Decision d, int held, Instant t) {
         wish = null;
         if (d.blocked() != null) {
-            LocalDate day = d.at().atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate();
-            if (!day.equals(blockedDayLogged)) log(newYork(d.at()) + " NO DECISIONS today: " + d.blocked());
-            blockedDayLogged = day;
+            LocalDate today = d.at().atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate();
+            if (!today.equals(blockedDayLogged)) log(newYork(d.at()) + " NO DECISIONS today: " + d.blocked());
+            blockedDayLogged = today;
             return false;
         }
         closing = 0;
-        int want = doneForDay && t.atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate().equals(lockDay) ? 0 : d.want();
+        int want = dayEnded(t) ? 0 : d.want();
         boolean change = want != held;
         String action = !change ? (held == 0 ? "stay flat" : "keep")
                 : held == 0 ? "enter" : want == 0 ? "close" : "close, then enter the other side";
@@ -205,11 +246,11 @@ public final class MomentumTrader {
         return true;
     }
 
-    /** The close did not go through, or it is past the exit time and no decision came (missing candles, late restart). */
+    /** The close did not go through, the day has ended, or it is past the exit time and no decision came (missing candles, late restart). */
     private void closeWhatIsLeft(Instant t) {
         int held = Integer.signum(engine.position());
         if (held == 0) return;
-        if (held == closing) {
+        if (held == closing || dayEnded(t)) {
             engine.close("MOMENTUM exit, repeated");
         } else if (inSession(t.plusSeconds(60), NoiseAreaMomentum.EXIT)) {
             closing = held;
@@ -287,8 +328,9 @@ public final class MomentumTrader {
         String history = days + "/" + NoiseAreaMomentum.HISTORY_DAYS + " days of history";
         LocalDate next = nextSession(engine.now());
         String holiday = UsMarketHolidays.nameOf(next);
-        return String.format(Locale.ROOT, "MOMENTUM (1 %s, stop 0.45%% of price but at most $%.0f, profit lock %s, %s)%s%s", SYMBOL,
-                engine.riskPerTrade(), lockEnabled ? "on" : "off", history,
+        return String.format(Locale.ROOT, "MOMENTUM (1 %s, stop 0.45%% of price but at most $%.0f, profit lock %s, daily profit stop %s, %s)%s%s", SYMBOL,
+                engine.riskPerTrade(), lockEnabled ? "on" : "off",
+                maxDailyProfit > 0 ? String.format(Locale.ROOT, "$%.0f", maxDailyProfit) : "off", history,
                 holiday == null ? "" : " NO TRADES on " + next + ": " + holiday,
                 days < NoiseAreaMomentum.HISTORY_DAYS ? " MISSING HISTORY: it will not trade" : "");
     }

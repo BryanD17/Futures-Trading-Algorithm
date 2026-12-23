@@ -294,7 +294,10 @@ public class LiveEngineRunner {
             this.bracketManager.setEventBus(eventBus); // AGENT-05: protective failures -> telemetry
             // AGENT-05.13: the bracket funnel lives in LiveBracketListener (unit tested).
             this.bracketManager.setListener(new LiveBracketListener(accountState, executionEngine, eventBus,
-                    this::notifyPositionClosed, () -> follower, this::bookUnansweredClose));
+                    this::notifyPositionClosed, () -> follower, new LiveBracketListener.UnansweredCloses() {
+                @Override public boolean bookIfFlat(String symbol) { return bookUnansweredClose(symbol); }
+                @Override public void bookReversed(BracketOrderManager.BracketOrder b) { bookReversedClose(b); }
+            }));
             // AGENT-05.11: the stop protects the POSITION's size, never a
             // bookkeeping counter (LIVE 2026-09-29: qty 0 after a partial).
             this.bracketManager.setPositionQuantityProvider(sym -> {
@@ -969,7 +972,8 @@ public class LiveEngineRunner {
         if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
             throw new IllegalStateException("live.strategy=MOMENTUM needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
         }
-        return new MomentumTrader(new MomentumEngine(), config.getBoolean("momentum.profitLock", false));
+        return new MomentumTrader(new MomentumEngine(), config.getBoolean("momentum.profitLock", false),
+                config.getDouble("momentum.maxDailyProfit", 0));
     }
 
     /** The narrow view of this runner that the momentum strategy works with. */
@@ -1022,7 +1026,7 @@ public class LiveEngineRunner {
     }
 
     /** A closing order that failed without a clear answer: the broker may have executed it all the same. */
-    private record UnansweredClose(Position position, double price, Instant at, String reason) {}
+    private record UnansweredClose(Position position, BracketOrderManager.BracketOrder bracket, double price, Instant at, String reason) {}
 
     private final Map<String, UnansweredClose> unansweredCloses = new ConcurrentHashMap<>();
 
@@ -1068,7 +1072,8 @@ public class LiveEngineRunner {
         } catch (Exception e) {
             com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.flattenClose", e);
             System.err.println("  ❌ Failed to close " + symbol + ": " + e.getMessage() + " — its stop keeps working");
-            unansweredCloses.put(symbol, new UnansweredClose(position, executionEngine.getLastPrice(symbol), clock.instant(), reason));
+            unansweredCloses.put(symbol, new UnansweredClose(position, bracketManager.getBracket(symbol),
+                    executionEngine.getLastPrice(symbol), clock.instant(), reason));
             return false;
         }
         unansweredCloses.remove(symbol);
@@ -1092,6 +1097,19 @@ public class LiveEngineRunner {
         executionEngine.clearOrderLevelsIfIdle(symbol);
         bookFlatten(u.position, u.position.getOpenedAt(), u.price, u.reason + " (estimated price)");
         return true;
+    }
+
+    /**
+     * The close was executed, and then its still resting stop filled too: the broker was reversed. Stop fill and buy-back
+     * are booked and cancel each other out; the close itself is added here. The stop counted the trade already.
+     */
+    private void bookReversedClose(BracketOrderManager.BracketOrder bracket) {
+        UnansweredClose u = unansweredCloses.get(bracket.symbol);
+        if (u == null || u.bracket != bracket || !unansweredCloses.remove(bracket.symbol, u)) return;
+        double pnl = calculatePnl(bracket.symbol, bracket.entryPrice, u.price, bracket.totalQuantity, bracket.entrySide);
+        System.err.println("[LIVE] " + bracket.symbol + " close got no answer but was executed: booking an ESTIMATE of $" + pnl
+                + " at the last price " + u.price);
+        accountState.recordRealizedPnL(pnl);
     }
 
     /** Never fails the start: without the history momentum does not trade, and the boot summary says so. */
