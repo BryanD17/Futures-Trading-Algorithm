@@ -88,7 +88,7 @@ class GexFetchTest(unittest.TestCase):
 
     def test_fetch_maps_with_the_futures_price_of_the_index_close(self):
         net = FakeNet({"/stock/NDX/": summary("NDX", 20000.0), "/stock/SPX/": summary("SPX", 6000.0, net_gex=-1e9), **topstep_answers()})
-        self.assertEqual(self.run_main(net=net), 0)
+        self.assertEqual(self.run_main("--topstep-history", net=net), 0)
         lv = self.levels()
         self.assertEqual(lv["NDX"]["future"], "MNQ")
         self.assertAlmostEqual(lv["NDX"]["ratio"], 1.01)
@@ -109,7 +109,7 @@ class GexFetchTest(unittest.TestCase):
 
     def test_one_index_failing_keeps_the_other_and_says_so(self):
         net = FakeNet({"/stock/NDX/": summary("NDX", 20000.0), "/stock/SPX/": gf.GexError("SPX: HTTP 403 not in your plan")})
-        self.assertEqual(self.run_main("--mnq", "20200", net=net), 1)
+        self.assertEqual(self.run_main("--mnq", "20200", "--mes", "6060", net=net), 1)
         self.assertEqual(set(self.levels()), {"NDX"})
         self.assertIn("403", self.err.getvalue())
 
@@ -160,6 +160,25 @@ class GexFetchTest(unittest.TestCase):
         src = self.home / "topstep-trading" / "gex_history.csv"
         self.assertEqual(self.run_main("--csv", str(src), "--out", str(self.home / "x.json")), 0)
         self.assertEqual(json.loads((self.home / "x.json").read_text())["snapshots"][0]["futuresLevels"]["callWall"], 6161.0)
+
+    def test_topstep_login_only_on_request(self):
+        net = FakeNet({"/stock/NDX/": summary("NDX", 20000.0), "/stock/SPX/": summary("SPX", 6000.0), **topstep_answers()})
+        self.assertEqual(self.run_main(net=net), 1)
+        self.assertEqual(self.run_main("--mnq", "20200", net=net), 1)   # MES still missing
+        self.assertEqual(net.calls, [])                                  # no login, no vendor request spent
+        self.assertIn("--mes PRICE", self.err.getvalue())
+        self.assertEqual(self.run_main("--mnq", "20200", "--mes", "6060", net=net), 0)
+        self.assertFalse([u for u, _, _ in net.calls if "loginKey" in u])
+
+    def test_topstep_needs_https_and_a_price_time(self):
+        with self.assertRaises(gf.GexError):
+            gf.Topstep({"apiUrl": "http://t.invalid", "username": "u", "apiKey": "k"}, FakeNet({}))
+        doc = summary("NDX", 20000.0)
+        doc["price"]["last_update"] = None
+        net = FakeNet({"/stock/NDX/": doc, **topstep_answers()})
+        self.assertEqual(self.run_main("--symbols", "NDX", "--topstep-history", net=net), 1)
+        self.assertIn("no price time", self.err.getvalue())
+        self.assertEqual(len(net.calls), 1)
 
     def test_missing_key(self):
         with mock.patch.dict(os.environ):

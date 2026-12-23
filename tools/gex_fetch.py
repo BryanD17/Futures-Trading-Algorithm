@@ -3,8 +3,8 @@
 
 Run it yourself, on your own computer, once before the 09:30 ET open:
 
-  python3 tools/gex_fetch.py                        # FlashAlpha (your own key) + Topstep price history
-  python3 tools/gex_fetch.py --mnq 28010 --mes 7012 # futures prices typed in, no Topstep login
+  python3 tools/gex_fetch.py --mnq 28010 --mes 7012 # FlashAlpha (your own key) + futures prices typed in
+  python3 tools/gex_fetch.py --topstep-history      # read those two prices with your TopstepX login instead
   python3 tools/gex_fetch.py --enter NDX 27876.5 28010.25 +1 28000 27000 27365   # no vendor at all
   python3 tools/gex_fetch.py --csv my_levels.csv    # rows you exported yourself
 
@@ -14,6 +14,11 @@ sign of netGex matters). The CSV columns are the history columns below.
 Key: environment variable FLASHALPHA_API_KEY, or the line flashalphaApiKey=... in
 ~/topstep-trading/gex.properties. It is sent in a header and never printed.
 Reads market data only; it cannot place an order. Standard library only.
+
+--topstep-history opens a second API-key login next to a running engine. Topstep documents that a second
+API-key session can take over the engine's market-data stream; this tool only makes history calls and never
+connects to the Market Hub, but Topstep does not say that this is safe, so it is off unless you ask for it.
+Do not use it while the engine is trading.
 """
 from __future__ import annotations
 
@@ -63,7 +68,8 @@ def iso(t):
 def index_price_time(t):
     """When an index print seen at t was made: t itself in the cash session, else the last 16:00 ET close.
 
-    Holidays and early closes are not known here; they end in "no futures bar", never in a wrong ratio.
+    Holidays and early closes are not known here. Most end in "no futures bar". On a cash holiday with
+    futures trading the result is only right if the vendor's price time is the real last print: type the prices.
     """
     e = t.astimezone(ET)
     if e.weekday() < 5 and dt.time(9, 30) <= e.time() <= dt.time(16, 0):
@@ -129,7 +135,8 @@ def from_flashalpha(doc):
         "as_of": as_of, "underlying": sym, "spot": spot, "net_gex": exp.get("net_gex"),
         "call_wall": exp.get("call_wall"), "put_wall": exp.get("put_wall"),
         "flip": exp.get("gamma_flip") if status in (None, "available") else None,
-        "price_time": index_price_time(min(as_of, parse_time(price.get("last_update") or iso(as_of)))),
+        # no price time = unknown moment: the Topstep lookup refuses it rather than guess
+        "price_time": index_price_time(min(as_of, parse_time(price["last_update"]))) if price.get("last_update") else None,
     }
 
 
@@ -170,6 +177,8 @@ class Topstep:
         if not all(props.get(k) for k in ("apiUrl", "username", "apiKey")):
             raise GexError("no Topstep credentials: pass --mnq and --mes instead")
         base = props["apiUrl"].rstrip("/")
+        if not base.lower().startswith("https://"):
+            raise GexError("apiUrl must start with https://")
         self.base, self.call = base if base.endswith("/api") else base + "/api", call
         auth = call(self.base + "/Auth/loginKey", None, {"userName": props["username"], "apiKey": props["apiKey"]})
         if not auth.get("token"):
@@ -224,6 +233,8 @@ def fetch_all(symbols, key, typed_prices, topstep, call=http_json):
             v = from_flashalpha(call(FLASHALPHA.format(u), {"X-Api-Key": key}))
             price = typed_prices.get(FUTURE_OF[u])
             if price is None:
+                if v["price_time"] is None:
+                    raise GexError(f"{u}: the vendor gave no price time: pass --{FUTURE_OF[u].lower()}")
                 client = client or topstep()
                 price = client.price(FUTURE_OF[u], v["price_time"])
             snaps.append(snapshot(v["as_of"], u, v["spot"], price, v["net_gex"],
@@ -242,6 +253,8 @@ def main(argv=None, now=None, call=http_json, home=None):
     p.add_argument("--symbols", default="NDX,SPX")
     p.add_argument("--mnq", type=float, help="MNQ price at the moment of the NDX price (before the open: yesterday 16:00 ET)")
     p.add_argument("--mes", type=float, help="same for MES / SPX")
+    p.add_argument("--topstep-history", action="store_true",
+                   help="read missing futures prices with your TopstepX login (not while the engine is trading)")
     p.add_argument("--enter", nargs=7, action="append",
                    metavar=("UNDERLYING", "SPOT", "FUTURE", "NETGEX", "CALLWALL", "PUTWALL", "FLIP"))
     p.add_argument("--as-of", help="time of the --enter numbers, ISO-8601 with zone (default: now)")
@@ -266,6 +279,10 @@ def main(argv=None, now=None, call=http_json, home=None):
             if not key:
                 raise GexError("no FlashAlpha key (see --help), or use --enter / --csv")
             typed = {k: v for k, v in (("MNQ", a.mnq), ("MES", a.mes)) if v is not None}
+            missing = [FUTURE_OF[u] for u in symbols if FUTURE_OF[u] not in typed]
+            if missing and not a.topstep_history:   # checked before the vendor call: it has a daily limit
+                raise GexError("type the futures price at the moment of the index price: "
+                               + " ".join(f"--{m.lower()} PRICE" for m in missing) + " (or --topstep-history, see --help)")
             snaps, errors = fetch_all(symbols, key, typed,
                                       lambda: Topstep(read_props(home / ".topstep" / "credentials.properties"), call), call)
         if any(parse_time(s["asOf"]) > now + dt.timedelta(minutes=5) for s in snaps):

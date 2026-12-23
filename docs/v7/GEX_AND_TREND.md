@@ -44,15 +44,22 @@ An unknown level has no feature rather than a zero.
 
 1. Put your own FlashAlpha key in `~/topstep-trading/gex.properties` as `flashalphaApiKey=<your key>`
    (or in the environment variable `FLASHALPHA_API_KEY`). Never commit it.
-2. Before 09:30 ET, on your own computer: `python3 tools/gex_fetch.py`
+2. Before 09:30 ET, on your own computer: `python3 tools/gex_fetch.py --mnq 28010.25 --mes 7012.50`
+   (the two prices are explained below).
 3. The engine picks up `~/topstep-trading/gex_levels.json` within 30 seconds.
 
 Set `advisor.gex.mode` before starting the engine: the file is only opened if the mode is not `OFF` at start.
 
 The tool also needs the MNQ/MES price **at the moment of the index price**. Before the open that is yesterday's 16:00 ET
-close, not the current futures price; mixing the two would shift every wall by the overnight move. It reads that 1-minute
-bar with your TopstepX login (history calls only, no orders). If you prefer no login, or after a holiday or early close,
-type the prices: `--mnq 28010.25 --mes 7012.50`. The levels are then scaled by futures/index (NDX to MNQ, SPX to MES).
+close, not the current futures price; mixing the two would shift every wall by the overnight move. Read the 16:00 ET
+closes off your chart and type them: `--mnq 28010.25 --mes 7012.50`. After a holiday or early close use the futures price
+at the last index print. The levels are then scaled by futures/index (NDX to MNQ, SPX to MES).
+
+`--topstep-history` reads that 1-minute bar with your TopstepX login instead (history calls only, no orders). It is off by
+default: [Topstep says](https://help.topstep.com/en/articles/11187768-topstepx-api-access) a second API-key session that
+connects to the market-data hub takes the stream away from the first. The tool never connects to that hub, but Topstep
+does not say whether a second login alone is harmless, and this was not tested against a running engine. Do not use it
+while the engine is trading.
 
 Without any vendor (numbers from any chart you are allowed to read; `-` = unknown; only the sign of net gamma matters):
 
@@ -62,7 +69,7 @@ Without any vendor (numbers from any chart you are allowed to read; `-` = unknow
 
 | Source | Decision |
 |---|---|
-| [FlashAlpha](https://flashalpha.com/docs/lab-api-stock-summary) | **Used.** Documented REST API with your own key. The [tier page](https://flashalpha.com/docs/tiers.md) opens the stock summary (net GEX, flip, walls) for index symbols to the Free plan (5 requests a day; the tool uses 2). The [terms](https://flashalpha.com/terms) allow pulling data into your own systems for internal or personal use, and forbid redistribution and sharing the key. |
+| [FlashAlpha](https://flashalpha.com/docs/lab-api-stock-summary) | **Used.** Documented REST API with your own key. The [tier page](https://flashalpha.com/docs/tiers.md) opens the stock summary (net GEX, flip, walls) for index symbols to the Free plan (5 requests a day; the tool uses 2). The [terms](https://flashalpha.com/terms) grant use for your own internal or personal purposes, and forbid redistribution, sharing the key and going around the rate limits. The tier page names SPX among its index examples but not NDX; if NDX is refused the tool says so and still writes SPX. |
 | [Cboe delayed quotes](https://www.cboe.com/terms) | **Not used.** The terms allow one personal copy but forbid storing it in a retrieval system or deriving a product or index from it without consent, and say the material is not for trading. Nothing there clearly permits automated access. |
 | [Tradier](https://docs.tradier.com/docs/market-data) | **Not used.** Data is only for people trading in a Tradier account; the sandbox has no indices or greeks. |
 | [MarketData.app](https://www.marketdata.app/pricing/) | **Not used.** The free plan's option data is 24 hours old and limited to 100 credits a day. |
