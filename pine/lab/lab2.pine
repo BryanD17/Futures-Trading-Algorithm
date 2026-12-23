@@ -23,9 +23,9 @@ type Stat
     float usd = 0.0
     float peak = 0.0
     float dd = 0.0
-    map<string, float> by
+    map<string, float> hb
     map<string, int> bn
-mk(string nm) => Stat.new(nm, by = map.new<string, float>(), bn = map.new<string, int>())
+mk(string nm) => Stat.new(nm, hb = map.new<string, float>(), bn = map.new<string, int>())
 method add(Stat this, float r, float usd, string k) =>
     this.n += 1
     this.w += r > 0.02 ? 1 : 0
@@ -38,7 +38,7 @@ method add(Stat this, float r, float usd, string k) =>
     this.usd += usd
     this.peak := math.max(this.peak, this.usd)
     this.dd := math.max(this.dd, this.peak - this.usd)
-    this.by.put(k, nz(this.by.get(k)) + r)
+    this.hb.put(k, nz(this.hb.get(k)) + r)
     this.bn.put(k, (this.bn.contains(k) ? this.bn.get(k) : 0) + 1)
     this.n
 method txt(Stat this) =>
@@ -47,8 +47,8 @@ method txt(Stat this) =>
         float m = this.s / this.n
         float sd = math.sqrt(math.max(this.sq / this.n - m * m, 1e-9))
         o += "n" + str.tostring(this.n) + " win" + str.tostring(100.0 * this.w / this.n, "#") + "% avg" + str.tostring(m, "#.###") + " PF" + str.tostring(this.gp / math.max(this.gl, 1e-9), "#.##") + " t" + str.tostring(m / (sd / math.sqrt(this.n)), "#.#") + " $" + str.tostring(this.usd, "#") + " dd" + str.tostring(this.dd, "#") + " |"
-        for k in this.by.keys()
-            o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.by.get(k), "#.#")
+        for k in this.hb.keys()
+            o += " " + k + ":" + str.tostring(this.bn.get(k)) + "/" + str.tostring(this.hb.get(k), "#.#")
     o
 // ---------------------------------------------------------------- A. OTE
 struct() =>
