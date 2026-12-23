@@ -107,6 +107,7 @@ if barstate.isfirst
             pM.push(Pos.new())
 var array<string> rec = array.new<string>(8, "")
 var string recDay = ""
+var bool recOpen = false
 var array<string> recs = array.new<string>()
 var array<float> lim = array.new<float>(8, na)
 var array<int> limD = array.new<int>(8, 0)
@@ -144,6 +145,12 @@ if barstate.isconfirmed
                     Pos p0 = pM.get(si * NX + x)
                     p0.block := 0
                     p0.dayUsd := 0
+                    if recOpen
+                        recs.push(str.tostring(x) + ":" + recDay + (hv ? "h" : "l") + rec.get(x))     // half day: never reached the last bar
+                    rec.set(x, "")
+                    limD.set(x, 0)
+                recDay := str.format_time(time, "yyMMdd", NY)
+                recOpen := true
             s.bars += 1
             s.vn += hlc3 * volume
             s.vd += volume
@@ -178,6 +185,8 @@ if barstate.isconfirmed
                     float r = p.e * SP
                     hiM := p.dayUsd + mr(p, p.d > 0 ? high : low)
                     loM := p.dayUsd + mr(p, p.d > 0 ? low : high)
+                    if x == 4
+                        hiM := math.min(hiM, p.dayUsd + 2000)
                     if p.d > 0 ? low <= p.st : high >= p.st
                         bool managed = (p.st - p.e) * p.d > -0.9 * r
                         loM := p.dayUsd + mr(p, p.st)
@@ -229,15 +238,11 @@ if barstate.isconfirmed
                             p.block := 0
                 else if last and p.d != 0
                     p.close_(q, close, hy, hv)
-                if slot == 0
-                    if x == 0
-                        recDay := str.format_time(time, "yyMMdd", NY)
-                    rec.set(x, "")
-                    limD.set(x, 0)
                 if not na(hiM)
                     rec.set(x, rec.get(x) + "," + str.tostring(loM, "#") + "," + str.tostring(hiM, "#") + "," + str.tostring(p.dayUsd + (p.d != 0 ? mr(p, close) : 0.0), "#"))
                 if last
                     recs.push(str.tostring(x) + ":" + recDay + (hv ? "h" : "l") + rec.get(x))
+                    recOpen := x < NX - 1
             h.push(math.abs(close / s.o - 1))
             if h.size() > 14
                 h.shift()
