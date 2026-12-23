@@ -1,6 +1,7 @@
 package com.topstep.trading.advice;
 
 import com.topstep.trading.config.EngineConfig;
+import com.topstep.trading.domain.Candle;
 import com.topstep.trading.event.EngineTelemetry;
 
 import java.util.ArrayList;
@@ -8,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -52,6 +54,26 @@ public final class AdvisorChain {
         } catch (IllegalArgumentException e) {
             EngineTelemetry.error("AdvisorChain.mode", "advisor." + name + ".mode=" + raw + " is not OFF|SHADOW|ACTIVE; using OFF");
             return SignalAdvisor.Mode.OFF;
+        }
+    }
+
+    /** Runner hook for completed 1m bars. Reaches OFF advisors too, so they are warm when switched on. Never throws. */
+    public void onCandle(Candle candle) {
+        feed("AdvisorChain.onCandle", a -> a.onCandle(candle));
+    }
+
+    /** Runner hook at startup, one completed day per call. Never throws. */
+    public void seedDaily(Candle completedDay) {
+        feed("AdvisorChain.seedDaily", a -> a.seedDaily(completedDay));
+    }
+
+    private void feed(String site, Consumer<SignalAdvisor> call) {
+        for (SignalAdvisor a : advisors) {
+            try {
+                call.accept(a);
+            } catch (RuntimeException e) {
+                EngineTelemetry.error(site, e);
+            }
         }
     }
 
