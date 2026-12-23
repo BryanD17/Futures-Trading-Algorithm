@@ -30,6 +30,15 @@ public interface TradingConnector {
     void subscribeMarketData(String symbol, MarketDataListener listener);
 
     /**
+     * Completed 30-minute bars of the last {@code days} calendar days, oldest first; time stamp = open of
+     * the bar. Returned to the caller only, never delivered to a market data listener. Throws when part
+     * of the range could not be fetched. Venues without history return an empty list.
+     */
+    default java.util.List<com.topstep.trading.domain.Candle> fetchThirtyMinuteBars(String symbol, int days) throws Exception {
+        return java.util.List.of();
+    }
+
+    /**
      * Unsubscribe from market data for a symbol.
      */
     void unsubscribeMarketData(String symbol);
