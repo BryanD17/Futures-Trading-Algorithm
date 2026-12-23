@@ -5,6 +5,9 @@ Pine Script v6 strategy on TradingView** and routed to **Lucid Trading** account
 webhook relay (CrossTrade) with broker-side brackets. The Java engine is the **research lab and parity
 oracle**; it no longer trades.
 
+> **V7 (2026-12-22): the Topstep API path is back**, off by default and limited to a practice account:
+> `docs/v7/TOPSTEP_SETUP.md`. The V6 text below about its removal is superseded.
+>
 > **V6 (2026-11-05).** Topstep access was permanently revoked on 2026-11-05; the TopstepX/ProjectX live path
 > was removed (LIVE mode fails loud, `POST /api/control/start?mode=LIVE` → 410). Everything below that
 > mentions Topstep is **historical** and kept for context. Start here:
@@ -91,7 +94,7 @@ This trading algorithm implements ICT/Smart Money Concepts (SMC) with strict ris
 ## Architecture
 
 > **Historical (Java live engine).** This is the V1–V5 picture. In V6 the connector layer's live path is
-> gone (`TopstepConn.` moved to `trading-engine/legacy`, not compiled; `MockConnector` remains for SIM /
+> gone (V7 restored `TopstepConn.`, see `docs/v7/TOPSTEP_SETUP.md`; `MockConnector` remains for SIM /
 > backtests) and the dashboard is a research viewer. The live path is the [V6 Architecture](#v6-architecture).
 
 The system follows an event-driven architecture with clear separation of concerns:

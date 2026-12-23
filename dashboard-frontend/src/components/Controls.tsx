@@ -110,7 +110,7 @@ export default function Controls() {
     return '#ef4444'
   }
 
-  const isRunning = status?.status === 'RUNNING' || status?.status === 'PAUSED'
+  const isRunning = status?.status === 'STARTING' || status?.status === 'RUNNING' || status?.status === 'PAUSED'
   const isStopped = status?.status === 'STOPPED' || !status?.status
   const isLive = status?.mode === 'LIVE'
 
@@ -140,7 +140,15 @@ export default function Controls() {
           >
             ▶️ Start SIM
           </button>
-          {/* V6 05.6: LIVE removed from the Java engine (the API answers 410). */}
+          {status?.liveEnabled && (
+            <button
+              onClick={() => handleStart('LIVE')}
+              disabled={loading}
+              className="btn-start-live"
+            >
+              🔴 Start LIVE
+            </button>
+          )}
         </div>
       )}
 
@@ -199,9 +207,8 @@ export default function Controls() {
             <h3>⚠️ Start LIVE Trading?</h3>
             <p>You are about to start <strong>LIVE</strong> trading mode.</p>
             <p className="warning-text">
-              • Real money is at risk<br/>
-              • Ensure you have tested in SIM mode<br/>
-              • Make sure Topstep credentials are set<br/>
+              • Real orders go to the Topstep account in your credentials file<br/>
+              • Only on your own computer: no VPS, VPN or remote server<br/>
               • Monitor closely during the session
             </p>
             <div className="modal-buttons">

@@ -89,7 +89,7 @@ class CancelOrderTruthTest {
         responses.put("/api/Order/cancel", "{\"success\":false,\"errorCode\":5,\"errorMessage\":null}");
         assertThatThrownBy(() -> connector.cancelOrder("3582761719"))
                 .isInstanceOf(TopstepConnector.OrderNotWorkingException.class)
-                .hasMessageContaining("not open at TopstepX")
+                .hasMessageContaining("not open at the broker")
                 .hasMessageContaining("already cancelled or filled");
     }
 

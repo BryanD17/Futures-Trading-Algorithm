@@ -1,5 +1,8 @@
 # Quick Start — Futures Trading Algorithm (Java lab) — V6
 
+> **V7 (2026-12-22): Topstep LIVE is back**, off by default: `docs/v7/TOPSTEP_SETUP.md`. It replaces every
+> statement below that LIVE is removed or answers 410.
+>
 > **V6 (2026-11-05): live trading moved to TradingView.** Topstep access was revoked; the Java engine is now
 > the **research lab and parity oracle**, not the trader. What that means for this guide:
 > - **BACKTEST / SIM** sections below still apply (defaults now use the `LUCID_FLEX_50K_EVAL` profile from
@@ -117,16 +120,9 @@ that has to land first.
 
 Boots `SimEngineRunner` with the MockConnector — safe for testing.
 
-### LIVE mode — REMOVED IN V6 (historical text follows)
+### LIVE mode (V7)
 
-```bash
-./gradlew :trading-engine:run --args="LIVE"
-# V6: prints "Topstep removed in V6 — live trading runs on TradingView (see RUNBOOK_TRADINGVIEW.md)" and exits 2.
-# Live execution: docs/RUNBOOK_TRADINGVIEW.md. TopstepConnector lives in trading-engine/legacy (not compiled).
-```
-
-> Everything below this line in the LIVE section describes the V1–V5 Topstep connector and is kept only as
-> history. None of the `TOPSTEP_*` variables or `~/.topstep/credentials.properties` are read by V6.
+Follow `docs/v7/TOPSTEP_SETUP.md`. Without `live.enabled=true`, LIVE refuses to start and says how to enable it.
 
 Credentials resolve in PRIORITY ORDER — higher sources silently win:
 
@@ -144,12 +140,12 @@ exists, setting `$env:TOPSTEP_ACCOUNT_ID` does NOTHING — the file's
 `accountId` wins. When Topstep rotates/replaces an account (e.g. a new
 PRAC account), update the FILE. The startup log prints which source was
 used and which account was resolved; the engine refuses to start unless
-the configured account exact-matches an active account, and refuses
-non-simulated accounts without `-Dtopstep.allowNonSimulated=true`.
+the configured account exact-matches an active account, and always refuses
+non-simulated (real-money) accounts (V7: `topstep.allowNonSimulated` is ignored).
 Always confirm the `Resolved trading account: ...` line before leaving
 the engine running.
 
-**This connects to real markets and risks real money. Do not enable
+**This sends real orders to your Topstep account. Do not enable
 LIVE until you have run a SIM session and watched the new Setup panel
 render a complete state-machine lifecycle.**
 

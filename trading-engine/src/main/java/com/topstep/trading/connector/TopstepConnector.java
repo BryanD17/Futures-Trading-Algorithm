@@ -23,12 +23,12 @@ import java.util.concurrent.*;
  * This connector integrates with TopstepX's trading platform through their
  * REST API with polling for market data (SignalR not implemented).
  *
- * IMPORTANT: Before using LIVE:
- * 1. Get API credentials from Topstep
- * 2. Set environment variables (TOPSTEP_API_URL, TOPSTEP_USERNAME, TOPSTEP_API_KEY, TOPSTEP_ACCOUNT_ID)
- * 3. Test thoroughly in SIM/paper mode first
+ * <p>Setup: docs/v7/TOPSTEP_SETUP.md. Every order path resolves the account
+ * through {@link #resolveAccountNode()}, so nothing can be sent before
+ * {@link TopstepAccountGuard} accepted the account (V7 rule H5). Topstep allows
+ * orders only from the owner's own computer (no VPS / VPN / remote server).
  */
-public class TopstepConnector implements TradingConnector {
+public class TopstepConnector implements BracketBroker {
     private static final Logger logger = LoggerFactory.getLogger(TopstepConnector.class);
 
     // Bar unit constants for TopstepX API
@@ -231,6 +231,10 @@ public class TopstepConnector implements TradingConnector {
         // Step 1: Authenticate
         authenticate();
 
+        // V7 H5: prove the account is allowed before any thread, market data
+        // or order path starts. Throws -> LIVE does not start.
+        resolveAccountNode();
+
         // Step 2: Start heartbeat to keep token fresh
         startHeartbeat();
 
@@ -283,7 +287,7 @@ public class TopstepConnector implements TradingConnector {
                 .url(searchUrl)
                 .header("Authorization", "Bearer " + authToken)
                 .header("Content-Type", "application/json")
-                .post(RequestBody.create(requestBody, MediaType.parse("application/json")))
+                .post(jsonBody(requestBody))
                 .build();
 
             try (Response response = httpClient.newCall(request).execute()) {
@@ -422,6 +426,12 @@ public class TopstepConnector implements TradingConnector {
         }
     }
 
+    /** Argument order that compiles on okhttp 3 and 4 alike. */
+    @SuppressWarnings("deprecation")
+    private static RequestBody jsonBody(String json) {
+        return RequestBody.create(MediaType.parse("application/json"), json);
+    }
+
     /**
      * Authenticate with TopstepX API using API key.
      */
@@ -438,7 +448,7 @@ public class TopstepConnector implements TradingConnector {
 
         Request request = new Request.Builder()
             .url(authUrl)
-            .post(RequestBody.create(authBody, MediaType.parse("application/json")))
+            .post(jsonBody(authBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -448,7 +458,6 @@ public class TopstepConnector implements TradingConnector {
             }
 
             String responseBody = response.body().string();
-            logger.debug("Auth response: {}", responseBody);
             JsonNode json = objectMapper.readTree(responseBody);
 
             // TopstepX returns HTTP 200 even on bad credentials, with
@@ -472,7 +481,7 @@ public class TopstepConnector implements TradingConnector {
             }
 
             if (token == null || token.isEmpty() || "null".equals(token)) {
-                throw new IOException("No auth token in response: " + responseBody);
+                throw new IOException("No auth token in the login response");
             }
 
             authToken = token;
@@ -680,7 +689,7 @@ public class TopstepConnector implements TradingConnector {
                     Request request = new Request.Builder()
                         .url(apiUrl + "/Contract/search")
                         .header("Authorization", "Bearer " + authToken)
-                        .post(RequestBody.create(searchBody, MediaType.parse("application/json")))
+                        .post(jsonBody(searchBody))
                         .build();
                     try (Response response = httpClient.newCall(request).execute()) {
                         if (!response.isSuccessful()) {
@@ -848,7 +857,7 @@ public class TopstepConnector implements TradingConnector {
             Request request = new Request.Builder()
                 .url(searchUrl)
                 .header("Authorization", "Bearer " + authToken)
-                .post(RequestBody.create(searchBody, MediaType.parse("application/json")))
+                .post(jsonBody(searchBody))
                 .build();
 
             try (Response response = httpClient.newCall(request).execute()) {
@@ -1342,7 +1351,7 @@ public class TopstepConnector implements TradingConnector {
             Request request = new Request.Builder()
                 .url(barsUrl)
                 .header("Authorization", "Bearer " + authToken)
-                .post(RequestBody.create(requestBody, MediaType.parse("application/json")))
+                .post(jsonBody(requestBody))
                 .build();
 
             try (Response response = httpClient.newCall(request).execute()) {
@@ -1721,7 +1730,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(orderUrl)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(orderBody, MediaType.parse("application/json")))
+            .post(jsonBody(orderBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -1810,6 +1819,7 @@ public class TopstepConnector implements TradingConnector {
      * @param listener Callback for order updates
      * @return The order ID
      */
+    @Override
     public String submitStopOrder(String symbol, OrderSide side, int quantity, double stopPrice,
                                   OrderListener listener) throws Exception {
         // CRITICAL: Round stop price to tick size to prevent rejection
@@ -1845,7 +1855,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(orderUrl)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(orderBody, MediaType.parse("application/json")))
+            .post(jsonBody(orderBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -1897,6 +1907,7 @@ public class TopstepConnector implements TradingConnector {
      * @param listener Callback for order updates
      * @return The order ID
      */
+    @Override
     public String submitTakeProfitOrder(String symbol, OrderSide side, int quantity, double limitPrice,
                                         OrderListener listener) throws Exception {
         // CRITICAL: Round limit price to tick size to prevent rejection
@@ -1931,7 +1942,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(orderUrl)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(orderBody, MediaType.parse("application/json")))
+            .post(jsonBody(orderBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -1993,9 +2004,8 @@ public class TopstepConnector implements TradingConnector {
      * Fuzzy matching (contains / single-account fallback) is deliberately
      * not supported: a Topstep login routinely has several active accounts
      * (practice + combines) and a loose match can route live orders to the
-     * wrong one. If the configured account is not found, or is not
-     * tradeable, this fails hard so the kill switch fires before any order
-     * is placed.
+     * wrong one. If the configured account is not found, or
+     * {@link TopstepAccountGuard} refuses it, this throws and no order can be sent.
      */
     private JsonNode resolveAccountNode() throws Exception {
         String accountUrl = apiUrl + "/Account/search";
@@ -2006,7 +2016,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(accountUrl)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(requestBody, MediaType.parse("application/json")))
+            .post(jsonBody(requestBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -2036,20 +2046,11 @@ public class TopstepConnector implements TradingConnector {
                     throw new IOException("Account " + accName + " matched but has no numeric id");
                 }
 
-                boolean canTrade = !account.has("canTrade") || account.get("canTrade").asBoolean();
-                if (!canTrade) {
-                    throw new IOException("Account " + accName + " is not tradeable (canTrade=false)");
-                }
-
-                boolean simulated = account.has("simulated") && account.get("simulated").asBoolean();
-                if (!simulated && !com.topstep.trading.config.EngineConfig.current().getBoolean("topstep.allowNonSimulated", false)) {
-                    throw new IOException("Account " + accName + " is NOT simulated. Refusing to trade "
-                        + "real money without -Dtopstep.allowNonSimulated=true");
-                }
+                TopstepAccountGuard.require(account);
 
                 cachedNumericAccountId = accId;
-                logger.info("Resolved trading account: {} (id={}, simulated={}, canTrade={})",
-                    accName, accId, simulated, canTrade);
+                logger.info("Resolved trading account: {} (id={}, {})", accName, accId,
+                    TopstepAccountGuard.describePolicy());
                 return account;
             }
 
@@ -2097,7 +2098,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(cancelUrl)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(cancelBody, MediaType.parse("application/json")))
+            .post(jsonBody(cancelBody))
             .build();
 
         try (Response response = httpClient.newCall(request).execute()) {
@@ -2167,123 +2168,13 @@ public class TopstepConnector implements TradingConnector {
      */
     public static final int CANCEL_CODE_NOT_WORKING = 5;
 
-    /** ProjectX order type: Stop (market). */
-    public static final int ORDER_TYPE_STOP = 4;
-    /** ProjectX order type: Limit. */
-    public static final int ORDER_TYPE_LIMIT = 1;
-
-    /**
-     * A cancel was refused because the order is no longer open at the broker
-     * (already cancelled or filled). It is GONE, not "still working".
-     */
-    public static class OrderNotWorkingException extends IOException {
-        private final String orderId;
-        private final int code;
-        public OrderNotWorkingException(String orderId, int code, String brokerMessage) {
-            super("Order " + orderId + " is not open at TopstepX (cancel code " + code
-                + (brokerMessage != null && !"null".equals(brokerMessage) ? ", " + brokerMessage : "")
-                + ") — already cancelled or filled");
-            this.orderId = orderId;
-            this.code = code;
-        }
-        public String getOrderId() { return orderId; }
-        public int getCode() { return code; }
-    }
-
-    /** One working order as the BROKER reports it. */
-    public static final class BrokerOrder {
-        public final String orderId;
-        public final String symbol;
-        public final String contractId;
-        public final int type;           // ProjectX: 1=Limit 2=Market 4=Stop ...
-        public final OrderSide side;
-        public final int size;
-        public final double stopPrice;   // NaN when absent
-        public final double limitPrice;  // NaN when absent
-
-        public BrokerOrder(String orderId, String symbol, String contractId, int type,
-                           OrderSide side, int size, double stopPrice, double limitPrice) {
-            this.orderId = orderId;
-            this.symbol = symbol;
-            this.contractId = contractId;
-            this.type = type;
-            this.side = side;
-            this.size = size;
-            this.stopPrice = stopPrice;
-            this.limitPrice = limitPrice;
-        }
-
-        public boolean isStop() { return type == ORDER_TYPE_STOP; }
-
-        @Override public String toString() {
-            String kind = isStop() ? "STOP" : (type == ORDER_TYPE_LIMIT ? "LIMIT" : "type" + type);
-            return "#" + orderId + " " + side + " " + kind + " " + size + " @ "
-                + (isStop() ? stopPrice : limitPrice);
-        }
-    }
-
-    /** One open position as the BROKER reports it. */
-    public static final class BrokerPosition {
-        public final String symbol;
-        public final String contractId;
-        public final boolean isLong;
-        public final int size;           // always > 0
-        public final double averagePrice;
-
-        public BrokerPosition(String symbol, String contractId, boolean isLong, int size, double averagePrice) {
-            this.symbol = symbol;
-            this.contractId = contractId;
-            this.isLong = isLong;
-            this.size = size;
-            this.averagePrice = averagePrice;
-        }
-
-        @Override public String toString() {
-            return (isLong ? "LONG " : "SHORT ") + size + " " + symbol + " @ " + averagePrice;
-        }
-    }
-
-    /** Broker positions + working orders, fetched together. */
-    public static final class BrokerSnapshot {
-        public final java.util.List<BrokerPosition> positions;
-        public final java.util.List<BrokerOrder> openOrders;
-
-        public BrokerSnapshot(java.util.List<BrokerPosition> positions, java.util.List<BrokerOrder> openOrders) {
-            this.positions = java.util.List.copyOf(positions);
-            this.openOrders = java.util.List.copyOf(openOrders);
-        }
-
-        public BrokerPosition position(String symbol) {
-            for (BrokerPosition p : positions) {
-                if (p.symbol.equalsIgnoreCase(symbol)) return p;
-            }
-            return null;
-        }
-
-        public java.util.List<BrokerOrder> ordersFor(String symbol) {
-            java.util.List<BrokerOrder> out = new java.util.ArrayList<>();
-            for (BrokerOrder o : openOrders) {
-                if (o.symbol.equalsIgnoreCase(symbol)) out.add(o);
-            }
-            return out;
-        }
-
-        /** Working STOP orders for {@code symbol} on {@code exitSide}. */
-        public java.util.List<BrokerOrder> stopsFor(String symbol, OrderSide exitSide) {
-            java.util.List<BrokerOrder> out = new java.util.ArrayList<>();
-            for (BrokerOrder o : ordersFor(symbol)) {
-                if (o.isStop() && o.side == exitSide) out.add(o);
-            }
-            return out;
-        }
-    }
-
     /**
      * Positions and working orders for the configured account, straight from
      * the broker (POST /Position/searchOpen + POST /Order/searchOpen).
      * Throws when either call fails — callers must never infer broker state
      * from a failed query.
      */
+    @Override
     public BrokerSnapshot fetchBrokerSnapshot() throws Exception {
         return new BrokerSnapshot(searchOpenPositions(), searchOpenOrders());
     }
@@ -2341,7 +2232,7 @@ public class TopstepConnector implements TradingConnector {
         Request request = new Request.Builder()
             .url(apiUrl + path)
             .header("Authorization", "Bearer " + authToken)
-            .post(RequestBody.create(body, MediaType.parse("application/json")))
+            .post(jsonBody(body))
             .build();
         try (Response response = httpClient.newCall(request).execute()) {
             String rb = response.body() != null ? response.body().string() : "";
@@ -2389,6 +2280,7 @@ public class TopstepConnector implements TradingConnector {
      * process (adopted at startup / by reconciliation), so its fill reaches
      * {@code listener} through the normal order-status poll.
      */
+    @Override
     public void trackExistingOrder(String orderId, String symbol, int quantity, OrderSide side,
                                    double price, OrderListener listener) {
         if (orderId == null || listener == null) return;

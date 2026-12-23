@@ -30,7 +30,9 @@ public class StatusController {
 
             // Determine status string
             String statusStr;
-            if (!running) {
+            if (engine.isStarting()) {
+                statusStr = "STARTING";
+            } else if (!running) {
                 statusStr = "STOPPED";
             } else if (paused) {
                 statusStr = "PAUSED";
@@ -40,6 +42,8 @@ public class StatusController {
 
             status.put("status", statusStr);
             status.put("mode", mode.toString());
+            // V7: the dashboard banner and Start LIVE button read this.
+            status.put("liveEnabled", com.topstep.trading.LiveTradingDisabledException.isLiveEnabled());
             status.put("timestamp", Instant.now());
             status.put("version", "1.0.0-SNAPSHOT");
 
