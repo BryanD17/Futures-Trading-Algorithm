@@ -142,8 +142,39 @@ class LintTest(unittest.TestCase):
         ok, r = rules(HEAD.replace("pyramiding = 0", "pyramiding = 2"))
         self.assertFalse(r["L9"][0])
 
+    def test_pyramiding_only_with_the_ladder_guards(self):
+        """V7: every single guard removed from the real build must fail the lint."""
+        with open(os.path.join(REPO, "pine", "dist", "LucidICT_v7.pine"), encoding="utf-8") as fh:
+            dist = fh.read()
+        self.assertTrue(rules(dist)[0])
+        for old, new in (("        if ldDir != 0\n            entryReject", "        if false\n            entryReject"),
+                         ("not flatOk(strategy.position_size", "not flatOkX(strategy.position_size"),
+                         ('            if i_entryMode != "MARKET_ON_CONFIRM"\n                ldDir', "            if true\n                ldDir"),
+                         ('            if i_entryMode == "MARKET_ON_CONFIRM"\n', "            if true\n"),
+                         ('        if entryReject == ""\n', "        if true\n"),
+                         ("strategy.entry(rungId, dir > 0 ? strategy.long : strategy.short", "strategy.entry(rungId, strategy.long"),
+                         ("pyramiding = 3,", "pyramiding = 4,")):
+            self.assertEqual(dist.count(old), 1, old)
+            ok, r = rules(dist.replace(old, new))
+            self.assertFalse(r["L9"][0], old)
+
+    def test_compile_error_classes(self):
+        good = "f(int a) =>\n    int b = a\n    b\n"
+        self.assertTrue(rules(HEAD + good)[1]["L12"][0])
+        for bad in ("f(int a) =>\n    if a > 0\n        a\n",                 # CE10235: ends in a block
+                    "method f(T this) =>\n    this.x := 1\n",                 # CE10235: ends in an assignment
+                    good + "f(float a) =>\n    a\n",                          # CE10182: overload
+                    "method push(T this, int a) =>\n    a\n",                 # CE10182: built-in name
+                    "if a ? b : c\n    x = 1\n"):
+            self.assertFalse(rules(HEAD + bad)[1]["L12"][0], bad)
+
+    def test_every_tuple_element_needs_the_offset(self):
+        call = "[a, b] = request.security(syminfo.tickerid, \"D\", [close[1], {}], lookahead = barmerge.lookahead_on)\n"
+        self.assertTrue(rules(HEAD + call.format("ta.ema(close, 20)[1]"))[1]["L3"][0])
+        self.assertFalse(rules(HEAD + call.format("ta.ema(close, 20)"))[1]["L3"][0])
+
     def test_real_dist_passes(self):
-        dist = os.path.join(REPO, "pine", "dist", "LucidICT_v6.pine")
+        dist = os.path.join(REPO, "pine", "dist", "LucidICT_v7.pine")
         r = subprocess.run([sys.executable, os.path.join(TOOLS, "pine_lint.py"), dist],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stdout.decode())

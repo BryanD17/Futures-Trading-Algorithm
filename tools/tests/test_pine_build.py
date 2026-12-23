@@ -39,7 +39,7 @@ class AssembleTest(unittest.TestCase):
         text, h = pine_build.assemble(self.src, "abc", "unstamped")
         lines = text.split("\n")
         self.assertEqual(lines[0], "//@version=6")
-        self.assertTrue(lines[1].startswith("// BUILD: LucidICT_v6 | git abc | built unstamped | src-sha256 " + h))
+        self.assertTrue(lines[1].startswith("// BUILD: LucidICT_v7 | git abc | built unstamped | src-sha256 " + h))
         i0 = lines.index("// ==== file: 00_header.pine ====")
         i1 = lines.index("// ==== file: 10_inputs.pine ====")
         i8 = lines.index("// ==== file: 80_strategy.pine ====")
@@ -134,10 +134,23 @@ class RealSourcesTest(unittest.TestCase):
             self.assertEqual(pine_build.strip_build_time(ta), pine_build.strip_build_time(tb))
 
     def test_committed_dist_is_current(self):
-        dist = os.path.join(REPO, "pine", "dist", "LucidICT_v6.pine")
-        r = subprocess.run([sys.executable, os.path.join(TOOLS, "pine_build.py"), "--check", "--out", dist],
+        r = subprocess.run([sys.executable, os.path.join(TOOLS, "pine_build.py"), "--check"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stdout.decode() + r.stderr.decode())
+        self.assertEqual(r.stdout.decode().count("OK (dist matches"), 2)
+
+    def test_v6_release_is_frozen(self):
+        v6 = slurp(os.path.join(REPO, "pine", "dist", "LucidICT_v6.pine"), "rb")
+        self.assertEqual(hashlib.sha256(v6).hexdigest(), "00fe5a5a82739d64117cfb9303b639adcf19c56b7597fb1ff3f6ea63c10ecf9c")
+
+    def test_premium_replaces_one_file_and_has_its_own_id(self):
+        src = os.path.join(REPO, "pine", "src")
+        a, ha = pine_build.assemble(src, "x", "unstamped")
+        b, hb = pine_build.assemble(src, "x", "unstamped", target="premium")
+        self.assertNotEqual(ha, hb)
+        self.assertEqual(a.count("// ==== file:"), b.count("// ==== file:"))
+        self.assertIn("| git", b.split("\n")[1])
+        self.assertTrue(b.split("\n")[1].startswith("// BUILD: LucidICT_v7_premium |"))
 
 
 if __name__ == "__main__":

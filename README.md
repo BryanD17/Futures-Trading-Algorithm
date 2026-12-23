@@ -57,7 +57,7 @@ oracle**; it no longer trades.
 
 | piece | where | owner doc |
 |---|---|---|
-| Pine sources (modular) → one pasteable file | `pine/src/*.pine` → `pine/dist/LucidICT_v6.pine` | [Building the Pine file](#building-the-pine-file) |
+| Pine sources (modular) → one pasteable file | `pine/src/*.pine` → `pine/dist/LucidICT_v7.pine` | [Building the Pine file](#building-the-pine-file) |
 | Plan numbers (data only, sourced) | `config/lucid_profiles.yaml` | `docs/LUCID_RULES.md` |
 | Relay payload builders + checker | `pine/src/75_payload.pine`, `tools/payload_check.py` | `docs/v6/RELAY_SETUP.md` |
 | Parity oracle + harness | `parity/*.csv`, `tools/pine_parity.py`, `tools/bars_drift.py`, `tools/run_parity.sh` | `docs/v6/GOLDEN_SIGNALS.md`, `PARITY_REPORT.md` |
@@ -223,7 +223,7 @@ Futures-Trading-Algorithm/
 │
 ├── pine/                    # V6: Pine Script v6 strategy
 │   ├── src/                 # modular sources 00_header … 95_debug (concatenated by tools/pine_build.py)
-│   └── dist/LucidICT_v6.pine# the ONE generated file the owner pastes (never hand-edited)
+│   └── dist/LucidICT_v7.pine# the ONE generated file the owner pastes (never hand-edited)
 │
 ├── tools/                   # V6: pine_build.py, pine_lint.py, payload_check.py,
 │   │                        #     pine_parity.py, bars_drift.py, run_parity.sh, tests/
@@ -342,11 +342,11 @@ cd api-backend
 
 V6 runs the strategy on TradingView. The Pine source is modular (`pine/src/NN_name.pine`, concatenated
 in numeric order because Pine has no `#include`); the owner pastes ONE generated file,
-`pine/dist/LucidICT_v6.pine`. Never edit `pine/dist/` by hand (master prompt R8).
+`pine/dist/LucidICT_v7.pine`. Never edit `pine/dist/` by hand (master prompt R8).
 
 ```bash
-python3 tools/pine_build.py                          # -> pine/dist/LucidICT_v6.pine
-python3 tools/pine_lint.py pine/dist/LucidICT_v6.pine # static safety checks (exit 1 on any FAIL)
+python3 tools/pine_build.py                          # -> pine/dist/LucidICT_v7.pine
+python3 tools/pine_lint.py pine/dist/LucidICT_v7.pine # static safety checks (exit 1 on any FAIL)
 python3 tools/pine_build.py --check                  # CI: fail if dist is stale vs pine/src
 python3 -m unittest discover -s tools/tests -v       # build + lint unit tests
 SOURCE_DATE_EPOCH=0 python3 tools/pine_build.py      # byte-reproducible build (fixed build time)
@@ -366,7 +366,7 @@ SOURCE_DATE_EPOCH=0 python3 tools/pine_build.py      # byte-reproducible build (
 | `90_alerts.pine` | Agent 04 | relay payloads |
 | `95_debug.pine` | 02 | optional overlay + gate table (off by default) |
 
-The header stamp (`// BUILD: LucidICT_v6 | git <sha> | built <UTC> | src-sha256 <hex16>`) and the Pine
+The header stamp (`// BUILD: LucidICT_v7 | git <sha> | built <UTC> | src-sha256 <hex16>`) and the Pine
 constant `BUILD_ID` (= src-sha256) identify exactly which sources a pasted script came from. `git <sha>` is
 `HEAD` at build time (`+src-modified` when `pine/src` had uncommitted edits). The only non-deterministic
 token is the build time; two builds of the same tree with `SOURCE_DATE_EPOCH` set (or `--no-time`) are
