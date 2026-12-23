@@ -103,14 +103,19 @@ public class TradingEngineMain {
     }
 
     /**
-     * V6 Agent 05.1: LIVE mode is removed from the Java engine (R6). Fails
-     * loud with the V6 message and a non-zero exit; no credential is read and
-     * no connection is attempted.
+     * Run LIVE mode (Topstep API). Needs live.enabled=true and credentials;
+     * the account guard decides whether the account may be traded.
      */
     private static void runLiveMode() {
-        System.err.println();
-        System.err.println("❌ " + LiveTradingRemovedException.MESSAGE);
-        System.err.println("   The Java engine is a research / backtest lab and the parity oracle in V6.");
-        System.exit(2);
+        if (!LiveTradingDisabledException.isLiveEnabled()) {
+            System.err.println("❌ " + LiveTradingDisabledException.MESSAGE);
+            System.exit(2);
+        }
+        try {
+            LiveEngineRunner.run();
+        } catch (Exception e) {
+            System.err.println("❌ LIVE did not start: " + e.getMessage());
+            System.exit(1);
+        }
     }
 }

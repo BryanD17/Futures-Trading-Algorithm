@@ -17,7 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * (CancelOrderTruthTest.brokerSnapshotParsing / cancelNotWorking,
  * ConnectorFailLoudTest.cancelWithoutAnIdFailsLoudly), retargeted at the
  * {@link BracketBroker} value types and {@link MockConnector}. The HTTP /
- * ProjectX wire halves stay in trading-engine/legacy (not compiled).
+ * ProjectX wire halves are in CancelOrderTruthTest / ContractBindingGuardTest.
  */
 class BrokerAgnosticContractTest {
 

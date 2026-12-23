@@ -1,5 +1,8 @@
 server:
   port: 8080
+  # V7 H6: only this computer may reach the controls (LIVE orders must come
+  # from the owner's own device). Never bind this to a network address.
+  address: 127.0.0.1
 
 spring:
   application:
