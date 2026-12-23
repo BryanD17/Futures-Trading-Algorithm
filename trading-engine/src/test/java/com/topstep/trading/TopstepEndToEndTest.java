@@ -248,6 +248,7 @@ class TopstepEndToEndTest {
                 if (v == null) System.clearProperty(k); else System.setProperty(k, v);
             });
             EngineConfig.reset();
+            com.topstep.trading.event.EngineTelemetry.resetForTests();
         }
     }
 
