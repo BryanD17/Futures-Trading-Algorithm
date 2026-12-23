@@ -1,9 +1,9 @@
 # Start here (Mac, Topstep practice account)
 
-The program on your Mac watches MNQ, MES and MGC and trades MNQ and MGC on your **Topstep practice account** through
-the TopstepX API. TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
+The program on your Mac trades one MNQ contract at a time on your **Topstep practice account** through the TopstepX API,
+with the **momentum** strategy: [MOMENTUM.md](MOMENTUM.md), read it first. The older strategy, V7, only logs what it would do. TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
 
-**The strategy lost money in its most recent tests, so this is for a practice account only.** On TradingView, 1 Nov to
+**V7 lost money in its most recent tests, and momentum has no real fills yet, so this is for a practice account only.** V7 on TradingView, 1 Nov to
 22 Dec 2026, sizes from the script's normal risk rules ($250 a trade), fees included, account loss limit off: entry at market -$1,942 (54 trades), one
 limit order -$1,778 (43 trades), the ladder -$2,108 (84 fills). Nothing here is proven to make money; see "What is unproven".
 
@@ -23,13 +23,14 @@ that contains `gradlew`). For example, if it is in your home folder: `cd ~/futur
    mkdir -p ~/topstep-trading
    cp config/profiles/practice.properties ~/topstep-trading/engine.properties
    ```
+   Did you do this before momentum existed? Then do it again, or V7 keeps trading. `live.strategy` in that file says which one trades.
 
 These settings only accept an account that TopstepX itself reports as a practice account.
 
 ## Every trading day
 
 1. VPN off, Mac plugged in, lid open. Do not run on days when the market closes early.
-2. **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
+2. Only for V7, skip it while momentum trades: **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
    09:30 ET. Optional: without them, that check passes every trade. If you have no paid data source, type in the numbers
    you read from a gamma chart (`+1` = net gamma positive, `-1` = negative):
    ```bash
@@ -43,10 +44,15 @@ These settings only accept an account that TopstepX itself reports as a practice
    cd dashboard-frontend && npm install && npm run dev   # window 2
    ```
    Open http://localhost:3000, press **Start LIVE**, confirm. Loading takes a few minutes.
-5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES`. A line
+5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES` and `strategy   MOMENTUM (... 14/14 days of history)`.
+   Best started before 09:30 ET; started later, it decides from the next half hour on. A line
    `!! DATA MISSING for ...` names the checks that will do nothing today. `model` is listed as missing until you train one ([MODEL.md](MODEL.md)).
 
 ## What a trade looks like in window 1
+
+Momentum writes one `[MOMENTUM]` line every half hour from 10:00 to 15:30 ET, then `LIVE Signal APPROVED`, one
+`[LADDER] ... resting` and `[BRACKET] ... stop ...` when it trades. It uses one contract, no checks and no partial profit.
+The rest of this table is what V7 looks like when it trades:
 
 | Line | Meaning |
 |---|---|
@@ -71,7 +77,7 @@ These settings only accept an account that TopstepX itself reports as a practice
 
 Then look at TopstepX: no position and no working orders. Closing the window alone does not close a trade.
 
-## Order flow: check the direction first
+## Order flow: check the direction first (V7 only)
 
 Order flow (who is pushing harder, buyers or sellers) starts in `SHADOW`: it is logged and changes nothing. TopstepX does
 not document whether its buy/sell flag means what we assume. Look for `aggressor check MNQ` in window 1. Only after 60% or more on two different days change
@@ -88,7 +94,8 @@ not document whether its buy/sell flag means what we assume. Look for `aggressor
 
 ## What is unproven
 
-- That it makes money. The TradingView tests above lost money in all three entry styles. The repo's own data is one week,
+- That momentum makes money: [MOMENTUM.md](MOMENTUM.md), "What is unproven".
+- That V7 makes money. The TradingView tests above lost money in all three entry styles. The repo's own data is one week,
   far too little. Buy history and run the [backtest](BACKTEST.md) before trusting it with anything but a practice account.
 - That the news, trend, gamma and order-flow checks help. They can only skip a trade, shrink it or take profit earlier.
 - Real TopstepX behaviour. All tests use a fake broker on the build machine. Watch the first trades from start to finish.
