@@ -1,5 +1,7 @@
 package com.topstep.trading.advice;
 
+import com.topstep.trading.domain.Candle;
+
 /**
  * An optional layer on top of the core chain: news, trend, orderflow, gex, model.
  * Contract: fast (no network or disk in {@link #advise}; read a cache a background
@@ -16,4 +18,10 @@ public interface SignalAdvisor {
     String name();
 
     Advice advise(SetupSnapshot setup);
+
+    /** Every completed 1m bar of every subscribed symbol, warm-up and live, before any decision on it. OFF advisors get it too. */
+    default void onCandle(Candle candle) {}
+
+    /** Warm start: one completed CME day per call; the timestamp is the session open (18:00 ET the evening before). */
+    default void seedDaily(Candle completedDay) {}
 }
