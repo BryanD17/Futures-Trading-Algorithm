@@ -441,7 +441,9 @@ def choose(results):
 def gates(e):
     return {"log loss beats the base rate": e["logLoss"] < e["logLossBaseRate"],
             "improvement in R after costs: whole CI above 0": e["improvementCI"][0] > 0,
-            "better than trading smaller at random in the same period: whole CI above 0": e["selectionSkillCI"][0] > 0}
+            "better than trading smaller at random in the same period: whole CI above 0": e["selectionSkillCI"][0] > 0,
+            # a filter cannot rescue a losing strategy; this is also where noise was approved most often
+            "average R with the model is above 0": e["avgRWith"] > 0}
 
 
 def train(d, seed=7, prior_trials=0, families=("logistic", "trees")):
@@ -482,8 +484,6 @@ def report(doc, d):
            f"Rows left out: {d.counts['not filled']} never filled, {d.counts['cut short']} cut short.",
            f"Results are net R (`{t['resultColumn']}`), out of sample only.", "", "## Gates", ""]
     out += [f"- {'PASS' if ok else 'FAIL'}: {name}" for name, ok in doc["gates"].items()]
-    if e["avgRWith"] <= 0:
-        out.append("- WARNING: even with the model the average result is not positive. A filter cannot rescue a losing strategy.")
     out += ["", "## Candidates on the same out-of-sample setups", "",
             f"Intervals are {tr['confidence']:.2%} (95% shared over {tr['familiesCompared'] + tr['priorTrials']} looks at this data). "
             f"Chosen: **{doc['type']}**.", "",

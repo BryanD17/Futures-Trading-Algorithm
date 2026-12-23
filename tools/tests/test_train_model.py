@@ -82,6 +82,14 @@ class TrainModelTest(unittest.TestCase):
         self.assertGreater(skill[0], 0)
         self.assertTrue(skill[0] < tm.selection_skill(block, r, mult) < skill[1])
 
+    def test_a_model_that_only_loses_less_is_not_approved(self):
+        e = {"logLoss": 0.6, "logLossBaseRate": 0.7, "improvementCI": [0.1, 0.3], "selectionSkillCI": [0.05, 0.2]}
+        self.assertTrue(all(tm.gates(dict(e, avgRWith=0.01)).values()))
+        for avg in (0.0, -0.05):
+            passed = tm.gates(dict(e, avgRWith=avg))
+            self.assertEqual([ok for ok in passed.values()], [True, True, True, False])
+        self.assertEqual(len(tm.gates(dict(e, avgRWith=1.0))), 4)
+
     def test_outcomes_can_never_be_inputs(self):
         path = fx.write(self.dir / "setups.csv", fx.rows(1, n=20))
         for name in ("y_r_live", "y_t1_before_stop", "y_mfe_r", "adv1_skip", "model.pWin", "contract"):

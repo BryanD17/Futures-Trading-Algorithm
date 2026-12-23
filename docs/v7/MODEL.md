@@ -59,17 +59,17 @@ The engine reads `model.file` (empty = `~/topstep-trading/setup_model.json`) onc
 
 ## Read the report
 
-- **Gates.** All three must pass, otherwise `approved` is false and the engine ignores the model even in ACTIVE:
+- **Gates.** All four must pass, otherwise `approved` is false and the engine ignores the model even in ACTIVE:
   1. its probabilities beat simply quoting the usual win rate;
   2. average R after costs is better with the model, and the whole confidence interval is above zero;
   3. it also beats *trading smaller at random in the same period*, and that whole interval is above zero too. Each of the five
      test periods is compared with itself. So neither "skip everything in a losing strategy" nor "happened to trade
      less in a bad month" counts as skill.
+  4. average R with the model is above zero. A filter that only makes a losing strategy lose less is not approved.
 - **AUC**: 0.50 = coin flip. Expect 0.52 to 0.60 if there is anything there. Much higher usually means a leak.
 - **Calibration**: when it says 40%, about 40% should have won.
 - **By year**: a gain that comes from one year only is weak evidence.
 - **What it leans on**: inputs near 0 were not useful.
-- **WARNING** about a negative average: do not trade it. The model only made a losing strategy lose less.
 
 Everything in the report is out of sample. "Not approved" is the most likely result, and a useful one.
 
@@ -99,8 +99,9 @@ Everything in the report is out of sample. "Not approved" is the most likely res
 | drifts, and wins and losses come in runs, about break-even | 0.4% | not measured |
 | drifts, and wins and losses come in runs, loses money | 1.1% | not measured |
 
-200 runs are few: 6 of 200 fits a true rate anywhere from about 1% to 6%. The weak spot is a strategy that loses money,
-which is why the report warns when the average stays negative. Do not trade such a model, approved or not.
+200 runs are few: 6 of 200 fits a true rate anywhere from about 1% to 6%. The table was measured with gates 1 to 3 only.
+The weak spot was a strategy that loses money, so gate 4 was added afterwards: with it, logistic only, 4 of 2000 runs were approved (0.2%; 1 of 500 on
+the drifting, losing strategy) and 0 of 100 with both candidates on the drifting, break-even one.
 
 ## When the engine passes a setup through unchanged
 
