@@ -36,6 +36,18 @@ class NewsAdvisorTest {
         assertThat(advisor(HOT).advise(trade(DAY + "T" + time, OrderSide.BUY)).skip()).isEqualTo(skip);
     }
 
+    @ParameterizedTest
+    @CsvSource({"08:24:59,false", "08:25:00,true", "08:30:00,true", "08:40:00,true", "08:40:01,false"})
+    void restingEntriesAreBlockedForExactlyThePause(String time, boolean blocked) {
+        Instant t = et(DAY + "T" + time);
+        assertThat(advisor(HOT).entryBlock(t) != null).isEqualTo(blocked);
+        assertThat(new NewsAdvisor(() -> NewsCalendar.EMPTY).entryBlock(t)).as("no calendar blocks nothing").isNull();
+        for (var mode : SignalAdvisor.Mode.values()) {
+            String why = new AdvisorChain(List.of(advisor(HOT)), n -> mode).entryBlock(t);
+            assertThat(why != null).as("%s", mode).isEqualTo(blocked && mode == SignalAdvisor.Mode.ACTIVE);
+        }
+    }
+
     @ParameterizedTest   // clocks change on 2027-03-14 and 2027-11-07; 8:30 ET must follow
     @CsvSource({"2027-03-12,2027-03-12T13:30:00Z", "2027-03-14,2027-03-14T12:30:00Z", "2027-03-15,2027-03-15T12:30:00Z",
             "2027-11-05,2027-11-05T12:30:00Z", "2027-11-07,2027-11-07T13:30:00Z", "2027-11-08,2027-11-08T13:30:00Z"})

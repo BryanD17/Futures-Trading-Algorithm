@@ -13,6 +13,8 @@ import com.topstep.trading.event.SetupCancelledEvent;
 import com.topstep.trading.event.StrategySignalEvent;
 import com.topstep.trading.event.SynchronousEventBus;
 import com.topstep.trading.execution.ExecutionEngine;
+import com.topstep.trading.orderflow.DatabentoTradesCsv;
+import com.topstep.trading.orderflow.OrderFlowTrackers;
 import com.topstep.trading.risk.LiveRiskPath;
 import com.topstep.trading.risk.PropFirmRiskEngine;
 import com.topstep.trading.strategy.DefaultStrategyContext;
@@ -73,11 +75,19 @@ final class SignalReplay {
     private final int ttlMinutes;
     private final AdvisorChain chain;
     private final List<Scenario> scenarios;
+    private final DatabentoTradesCsv trades;
     private final List<Setup> setups = new ArrayList<>();
     private int denied;
     private long fed;
 
     SignalReplay(BarSeries bars, BarSeries smt, int warmupDays, int ttlMinutes, AdvisorChain chain, List<Scenario> scenarios) {
+        this(bars, smt, warmupDays, ttlMinutes, chain, scenarios, null);
+    }
+
+    /** @param trades history of the traded symbol for the order-flow advisor, or null */
+    SignalReplay(BarSeries bars, BarSeries smt, int warmupDays, int ttlMinutes, AdvisorChain chain, List<Scenario> scenarios,
+                 DatabentoTradesCsv trades) {
+        this.trades = trades;
         this.bars = bars;
         this.smt = smt;
         this.warmupDays = warmupDays;
@@ -162,7 +172,7 @@ final class SignalReplay {
                     filled[0] = false;
                     last[0] = null;
                     if (i >= from) {
-                        last[0] = record(i, sig, strategy.getSetupContext(), o.getQuantity());
+                        last[0] = record(i, sig, strategy.getSetupContext());
                         setups.add(last[0]);
                     }
                 } else {
@@ -196,8 +206,9 @@ final class SignalReplay {
         a.setCurrentBalance(a.getHighestEndOfDayBalance());
     }
 
-    private Setup record(int i, StrategySignalEvent sig, SetupContext ctx, int quantity) {
-        SetupSnapshot snap = SetupAdapter.snapshot(sig, ctx, bars.time(i), quantity, bars.tick);
+    private Setup record(int i, StrategySignalEvent sig, SetupContext ctx) {
+        SetupSnapshot snap = java.util.Objects.requireNonNull(sig.getSnapshot(), "signal without a snapshot");   // what live scores too
+        if (trades != null) trades.advanceTo(snap.decisionTime(), OrderFlowTrackers.forSymbol(bars.root));
         Map<String, String> tags = new LinkedHashMap<>();
         tags.put("session", SessionClassifier.classify(bars.time(i)).name());
         tags.put("pd_array", ctx.pdArrayKind == null ? "" : ctx.pdArrayKind);

@@ -83,8 +83,9 @@ The values in the example are made up. No history file ships with the repo.
 ## Runner wiring (package 02)
 
 Nothing news-specific: `Advisors.defaultChain()` creates the advisor and `AdvisorChain.onCandle(candle)` must get every
-completed 1m bar, warm-up included, before `evaluate`. The advisor judges new setups only: a ladder rung already
-resting at the broker can still fill inside the pause unless the runner cancels it.
+completed 1m bar, warm-up included, before `evaluate`. In `ACTIVE`, `entryBlock` also cancels entries that already rest when
+the pause begins: ladder limits within about 5 seconds, a single limit (ladder off) within about 30. A position that is
+already open keeps its stop and targets.
 
 ## Not verified
 

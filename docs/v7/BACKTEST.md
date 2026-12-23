@@ -46,6 +46,7 @@ Output in `data/backtest_v7/`: `report.md` (start here), `trades.csv` (every tra
 |---|---|
 | `--symbol MES` | trade MES with MNQ as SMT feed |
 | `--advisors news=ACTIVE,gex=SHADOW` | also run with these advisors; repeat the option for more scenarios. The plain strategy always runs too |
+| `--trades FILE`, `--trades-symbol MNQ.v.0` | Databento `trades` CSV (plain or .gz) for the `orderflow` advisor, see `ORDER_FLOW.md` |
 | `--account LUCID_FLEX_50K_EVAL` | Lucid loss limits instead of Topstep 50K |
 | `--exits LIVE` | only the live bracket (default `LIVE,T1`) |
 | `--contracts 6`, `--max-trades-day 3` | size cap, daily trade cap |
@@ -162,8 +163,6 @@ full budget, so they do not depend on other trades.
 ## 9. Known limits
 
 - 1-minute bars: queue position, spread and sub-minute order are unknown. The rules above are the pessimistic side.
-- Until package 02's `getSnapshot()` is merged, the PD array comes from the setup context. An order block whose middle
-  lies outside the OTE band then gets an approximate far edge. The adapter switches over by itself.
 - Live also cancels some orders when a killzone closes (`LiveEngineRunner.checkStaleOrders`); not modelled.
 - Advisors get every completed bar before the decision on it, as the live engine feeds them, and at a roll the
   closes of earlier days restated on the new contract's scale. An advisor without data for a setup (not in the
@@ -171,7 +170,8 @@ full budget, so they do not depend on other trades.
   advisor had data for and says so in bold when that is none: such rows equal the plain strategy and test nothing.
   The trend advisor needs 20 completed days first. The gamma advisor needs a history file covering the dates
   (`-Dgex.file=<path>`); today's file says nothing about past years. The news advisor needs a calendar covering
-  the dates (`-Dnews.calendarFile=<path>`, see `NEWS.md`).
+  the dates (`-Dnews.calendarFile=<path>`, see `NEWS.md`). The order-flow advisor needs `--trades` for the traded symbol.
+  The model advisor (package 08) is not part of this build yet.
 - The strategy can approve a setup when price is already past its stop (seen once on MES in the repo's week). The
   live engine would fill and flatten at once; the backtest does the same.
 - Results of a lost account restart at $50,000, so "net $" is the sum over accounts, not one account's balance.

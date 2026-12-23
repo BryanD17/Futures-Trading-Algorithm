@@ -20,25 +20,27 @@ import java.util.regex.Pattern;
  * 127.0.0.1, no network). Contract/search answers per searchText; bar
  * requests are served from a scripted queue of (status, Retry-After, body).
  */
-final class FakeTopstepX implements AutoCloseable {
+public final class FakeTopstepX implements AutoCloseable {
 
     record Scripted(int status, String retryAfter, String body) {}
 
-    record Call(String path, String body) {}
+    public record Call(String path, String body) {}
 
     private final HttpServer server;
     /** searchText -> Contract/search response body. Missing = empty contracts list. */
-    final Map<String, String> contractSearch = new ConcurrentHashMap<>();
+    public final Map<String, String> contractSearch = new ConcurrentHashMap<>();
     /** Fixed responses by path. */
-    final Map<String, String> responses = new ConcurrentHashMap<>();
+    public final Map<String, String> responses = new ConcurrentHashMap<>();
+    /** V7: answers computed from the request body, by path; they win over {@link #responses}. */
+    public final Map<String, java.util.function.UnaryOperator<String>> handlers = new ConcurrentHashMap<>();
     /** Scripted History/retrieveBars responses; when empty, {@link #defaultBars} is served. */
     final Deque<Scripted> bars = new ArrayDeque<>();
     volatile Scripted defaultBars = new Scripted(200, null, "{\"bars\":[],\"success\":true,\"errorCode\":0}");
-    final List<Call> calls = new CopyOnWriteArrayList<>();
+    public final List<Call> calls = new CopyOnWriteArrayList<>();
 
     private static final Pattern SEARCH_TEXT = Pattern.compile("\"searchText\"\\s*:\\s*\"([^\"]*)\"");
 
-    FakeTopstepX() throws IOException {
+    public FakeTopstepX() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         responses.put("/api/Account/search",
                 "{\"accounts\":[{\"id\":28042793,\"name\":\"PRAC-TEST\",\"canTrade\":true,\"simulated\":true}],\"success\":true}");
@@ -61,6 +63,8 @@ final class FakeTopstepX implements AutoCloseable {
                 status = s.status();
                 retryAfter = s.retryAfter();
                 body = s.body();
+            } else if (handlers.containsKey(path)) {
+                body = handlers.get(path).apply(reqBody);
             } else {
                 body = responses.getOrDefault(path, "{\"success\":false,\"errorCode\":99}");
             }
@@ -76,7 +80,7 @@ final class FakeTopstepX implements AutoCloseable {
         server.start();
     }
 
-    String url() {
+    public String url() {
         return "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
@@ -84,7 +88,7 @@ final class FakeTopstepX implements AutoCloseable {
         return new TopstepConnector(url(), "u", "k", "PRAC-TEST", false);
     }
 
-    long count(String path) {
+    public long count(String path) {
         return calls.stream().filter(c -> c.path().equals(path)).count();
     }
 

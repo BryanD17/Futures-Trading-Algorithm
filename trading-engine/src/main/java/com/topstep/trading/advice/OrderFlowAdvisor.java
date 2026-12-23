@@ -31,6 +31,12 @@ public final class OrderFlowAdvisor implements SignalAdvisor {
     @Override
     public String name() { return "orderflow"; }
 
+    /** The stream has just been started when this is asked; a verdict needs 10 unbroken windows of trades. */
+    @Override
+    public String dataStatus(java.time.Instant now, java.util.Collection<String> symbols) {
+        return "live trades, connecting; wait for \"[orderflow] market hub live\", first verdict about 10 minutes later";
+    }
+
     @Override
     public Advice advise(SetupSnapshot setup) {
         EngineConfig config = EngineConfig.current();

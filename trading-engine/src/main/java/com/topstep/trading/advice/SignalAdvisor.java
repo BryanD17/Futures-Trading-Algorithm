@@ -25,6 +25,9 @@ public interface SignalAdvisor {
     /** Non-null = the reason why no resting entry may fill at {@code now}. Fast; asked every few seconds. */
     default String entryBlock(java.time.Instant now) { return null; }
 
+    /** Boot summary: what data this advisor holds for these symbols at {@code now}. "MISSING ..." = it will pass everything. */
+    default String dataStatus(java.time.Instant now, java.util.Collection<String> symbols) { return "no data needed"; }
+
     /** Warm start: one completed CME day per call; the timestamp is the session open (18:00 ET the evening before). */
     default void seedDaily(Candle completedDay) {}
 }
