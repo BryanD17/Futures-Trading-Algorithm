@@ -45,6 +45,8 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         boolean bookIfFlat(String symbol);
         /** The stop filled as well and the reversed position was closed: the close itself is still to be booked, if there is one. */
         void bookReversed(BracketOrderManager.BracketOrder bracket);
+        /** A position is gone and nobody reported its exit: the booked P&L is wrong by an unknown amount. */
+        default void resultUnknown(String symbol) { }
     }
 
     LiveBracketListener(AccountState accountState, ExecutionEngine executionEngine, EventBus eventBus,
@@ -229,6 +231,7 @@ class LiveBracketListener implements BracketOrderManager.BracketListener {
         boolean adopted = pos != null ? pos.isAdopted() : bracket.adopted;
         accountState.closePosition(sym);
         executionEngine.clearOrderLevelsIfIdle(sym);
+        if (pos != null && !bracket.observeOnly) unansweredCloses.resultUnknown(sym);
         if (adopted) {
             System.err.println("[LIVE] ADOPTED position released: " + sym + " (broker flat)");
             return;

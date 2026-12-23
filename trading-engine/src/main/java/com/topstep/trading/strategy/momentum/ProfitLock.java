@@ -15,6 +15,14 @@ final class ProfitLock {
     private double best;
     private double floor = Double.NaN;
 
+    ProfitLock() {}
+
+    /** As it was before a restart. */
+    ProfitLock(double best, double floor) {
+        this.best = best;
+        this.floor = floor;
+    }
+
     /** The best result seen inside a 1m candle. */
     void saw(double favourable) { best = Math.max(best, favourable); }
 
@@ -30,6 +38,8 @@ final class ProfitLock {
         if (best >= START_AT) floor = Double.isNaN(floor) ? best * KEEP : Math.max(floor, best * KEEP);
         return touched(now);
     }
+
+    double best() { return best; }
 
     /** NaN while the lock is not set. */
     double floor() { return floor; }

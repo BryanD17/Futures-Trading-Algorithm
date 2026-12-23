@@ -35,6 +35,8 @@ public class AccountState {
     private final Map<LocalDate, Double> dailyPnL;
 
     private Instant lastUpdated;
+    /** Hears every booking of realized P&L. */
+    private volatile java.util.function.DoubleConsumer realizedListener = pnl -> { };
 
     public AccountState(double startingBalance) {
         this.startingBalance = startingBalance;
@@ -188,7 +190,11 @@ public class AccountState {
         dailyPnL.merge(tradingDay, pnl, Double::sum);
 
         this.lastUpdated = Instant.now();
+        realizedListener.accept(pnl);
     }
+
+    /** Called with the $ of every booking, on the thread that books it. */
+    public void setRealizedListener(java.util.function.DoubleConsumer listener) { this.realizedListener = listener; }
 
     /**
      * Record a COMPLETED trade (position fully closed) for the

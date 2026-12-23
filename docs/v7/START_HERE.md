@@ -1,9 +1,10 @@
 # Start here (Mac, Topstep practice account)
 
-The program on your Mac trades one MNQ contract at a time on your **Topstep practice account** through the TopstepX API,
-with the **momentum** strategy: [MOMENTUM.md](MOMENTUM.md), read it first. The older strategy, V7, only logs what it would do. TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
+The program on your Mac trades up to 5 MNQ contracts, one trade at a time, on your **Topstep practice account** through the
+TopstepX API. It uses **model 1**: the momentum strategy and V7 share the account, with daily limits for the evaluation and the funded
+phase. Read [MODEL1.md](MODEL1.md) first; momentum itself is explained in [MOMENTUM.md](MOMENTUM.md). TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.
 
-**V7 lost money in its most recent tests, and momentum has no real fills yet, so this is for a practice account only.** V7 on TradingView, 1 Nov to
+**V7 lost money in its most recent tests, and neither momentum nor model 1 has had a real fill yet, so this is for a practice account only.** V7 on TradingView, 1 Nov to
 22 Dec 2026, sizes from the script's normal risk rules ($250 a trade), fees included, account loss limit off: entry at market -$1,942 (54 trades), one
 limit order -$1,778 (43 trades), the ladder -$2,108 (84 fills). Nothing here is proven to make money; see "What is unproven".
 
@@ -23,14 +24,14 @@ that contains `gradlew`). For example, if it is in your home folder: `cd ~/futur
    mkdir -p ~/topstep-trading
    cp config/profiles/practice.properties ~/topstep-trading/engine.properties
    ```
-   Did you do this before momentum existed? Then do it again, or V7 keeps trading. `live.strategy` in that file says which one trades.
+   Did you do this before model 1 existed? Then do it again, or the old strategy keeps trading alone. `live.strategy` in that file says which one trades.
 
 These settings only accept an account that TopstepX itself reports as a practice account.
 
 ## Every trading day
 
-1. VPN off, Mac plugged in, lid open. Momentum skips US holidays and early-close days by itself; do not run V7 on them.
-2. Only for V7, skip it while momentum trades: **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
+1. VPN off, Mac plugged in, lid open. Do not run it on US holidays and early-close days: momentum skips them by itself, V7 does not.
+2. Only for `live.strategy=V7`, skip it with model 1: **Gamma levels** (prices where option dealers' hedging is expected to slow or speed up the Nasdaq index), before
    09:30 ET. Optional: without them, that check passes every trade. If you have no paid data source, type in the numbers
    you read from a gamma chart (`+1` = net gamma positive, `-1` = negative):
    ```bash
@@ -44,17 +45,17 @@ These settings only accept an account that TopstepX itself reports as a practice
    cd dashboard-frontend && npm install && npm run dev   # window 2
    ```
    Open http://localhost:3000, press **Start LIVE**, confirm. Loading takes a few minutes.
-5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES` and `strategy   MOMENTUM (... 14/14 days of history)`,
-   and on a holiday `NO TRADES on ...`.
+5. In window 1, read the block **V7 BOOT SUMMARY**. It must say `practice account: YES` and `strategy   COMBINED (model 1 ... 14/14 days of history`,
+   with your phase, the profit so far and today's limits.
    Best started before 09:30 ET; started later, it decides from the next half hour on. A line
    `!! DATA MISSING for ...` names the checks that will do nothing today. `model` is listed as missing until you train one ([MODEL.md](MODEL.md)).
 
 ## What a trade looks like in window 1
 
 Momentum writes one `[MOMENTUM]` line every half hour from 10:00 to 15:30 ET, then `LIVE Signal APPROVED`, one
-`[LADDER] ... resting` and `[BRACKET] ... stop ...` when it trades. It uses one contract, no checks and no partial profit.
-It stops for the day once the day is up $1,550; change `momentum.maxDailyProfit` in `~/topstep-trading/engine.properties`, or set it to `0` to switch that off.
-The rest of this table is what V7 looks like when it trades:
+`[LADDER] ... resting` and `[BRACKET] ... stop ...` when it trades: 5 contracts, no partial profit.
+V7 writes `LIVE Signal APPROVED` when it finds a setup. `SKIPPED` means that the other one was first, or the day has ended.
+`[COMBINED] DAILY WIN STOP` or `DAILY LOSS STOP` ends the day. The `ADVISOR` and three-line `[LADDER]` rows below appear only with `live.strategy=V7`:
 
 | Line | Meaning |
 |---|---|
@@ -90,12 +91,13 @@ not document whether its buy/sell flag means what we assume. Look for `aggressor
 - **If the Mac or the internet dies while entry limits rest, one can fill at Topstep with no stop**, because the program
   places the stop after the fill. Open TopstepX (phone works) at once: cancel the orders, or set a stop by hand.
 - Fills are noticed about every 2 seconds, so even normally a new fill is without its stop for a few seconds.
-- **A restart sets the daily loss count and the maximum-loss measurement back to zero.** Topstep keeps counting. Do not
-  restart to keep trading after a losing day.
+- **A restart sets the maximum-loss measurement back to zero**, and with `live.strategy=V7` the daily loss count too. Topstep keeps
+  counting. Model 1 remembers its day and its phase ([MODEL1.md](MODEL1.md), "Restart").
 - Do not trade the same account by hand while it runs.
 
 ## What is unproven
 
+- That model 1 passes an evaluation: it has never traded, and its limits work once a minute and before fees.
 - That momentum makes money: [MOMENTUM.md](MOMENTUM.md), "What is unproven".
 - That V7 makes money. The TradingView tests above lost money in all three entry styles. The repo's own data is one week,
   far too little. Buy history and run the [backtest](BACKTEST.md) before trusting it with anything but a practice account.

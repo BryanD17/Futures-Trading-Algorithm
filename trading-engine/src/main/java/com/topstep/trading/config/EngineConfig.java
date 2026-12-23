@@ -247,9 +247,15 @@ public final class EngineConfig {
         k.add(secret("topstep.accountId", "TopstepX account id"));
         // V7 (docs/v7/SPEC.md): every feature is OFF by default
         k.add(key("live.enabled", Type.BOOL, "false", "V7: allow LIVE mode (Topstep API, from the owner's own computer)"));
-        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM: the one strategy that may send LIVE orders; any other value stops the start (docs/v7/MOMENTUM.md)"));
+        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM | COMBINED: what may send LIVE orders; COMBINED = both on MNQ, one position at a time (docs/v7/MODEL1.md); any other value stops the start (docs/v7/MOMENTUM.md)"));
         k.add(key("momentum.profitLock", Type.BOOL, "false", "MOMENTUM: once the day was up 2R, end it when half of its best result is given back; the floor moves at 30m closes only"));
         k.add(key("momentum.maxDailyProfit", Type.DOUBLE, "0", "MOMENTUM: $ (before fees, open trade included) at which the day ends; checked on every 1m candle; 0 = off"));
+        k.add(key("account.phase", Type.ENUM, "EVAL", "COMBINED: EVAL | FUNDED, which daily limits apply; changing it starts a new phase at $0; any other value stops the start"));
+        k.add(key("combined.maxRiskPerTrade", Type.DOUBLE, "550", "COMBINED: $ one trade may risk; contracts = floor(this / ($2 x stop points)), at most 5 MNQ"));
+        k.add(key("combined.eval.maxDailyWin", Type.DOUBLE, "1550", "COMBINED, EVAL: $ (before fees, open trade included) at which a trading day ends; less when the phase target is closer"));
+        k.add(key("combined.eval.maxDailyLoss", Type.DOUBLE, "1000", "COMBINED, EVAL: $ lost (before fees, open trade included) at which a trading day ends; cannot be switched off"));
+        k.add(key("combined.funded.maxDailyLoss", Type.DOUBLE, "700", "COMBINED, FUNDED: $ lost (before fees, open trade included) at which a trading day ends; cannot be switched off"));
+        k.add(key("combined.phaseTarget", Type.DOUBLE, "3000", "COMBINED: $ of booked profit at which the phase is done and trading stops"));
         k.add(key("topstep.allowedAccounts", Type.ENUM, "PRACTICE", "V7: PRACTICE = practice accounts only | SIMULATED = also Combine / Express Funded"));
         k.add(key("entry.ladder.enabled", Type.BOOL, "false", "V7: split the entry into up to 3 resting limits across the PD array"));
         k.add(key("entry.ladder.weights", Type.CSV, "3,2,1", "V7: contracts per rung, first-reached price first"));

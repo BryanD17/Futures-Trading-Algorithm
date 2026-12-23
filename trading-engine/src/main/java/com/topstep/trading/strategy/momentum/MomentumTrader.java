@@ -5,6 +5,8 @@ import com.topstep.trading.domain.ContractSpecs;
 import com.topstep.trading.domain.OrderSide;
 import com.topstep.trading.event.StrategySignalEvent;
 import com.topstep.trading.event.StrategySignalEvent.SignalType;
+import com.topstep.trading.risk.CombinedLimits;
+import com.topstep.trading.risk.DayStateFile;
 import com.topstep.trading.strategy.LiveStrategy;
 import com.topstep.trading.strategy.TradeTier;
 import com.topstep.trading.strategy.TradingSessionCalendar;
@@ -19,6 +21,8 @@ import java.time.LocalTime;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Turns the decisions of {@link NoiseAreaMomentum} into entry signals and exits for the LIVE engine.
@@ -36,12 +40,16 @@ public final class MomentumTrader {
         Instant now();
         /** Started, history replay finished, and a candle with this time stamp is recent. */
         boolean isLive(Instant candleTime);
-        /** Signed MNQ contracts the engine manages. */
+        /** Signed MNQ contracts of this strategy (those of another one do not count). */
         int position();
-        /** An entry order may still fill. */
+        /** An entry order of this strategy may still fill. */
         boolean entryResting();
         /** Null when neither the engine nor the broker has a position or order on MNQ, else what is in the way. */
         String busy();
+        /** COMBINED: the trade or order of the other strategy that has the account now, else null. */
+        default String otherTrade() { return null; }
+        /** COMBINED: the shared daily limits or the phase allow no more trades. */
+        default boolean stopped() { return false; }
         double riskPerTrade();
         /** Average entry price of {@link #position()}; meaningless when that is 0. */
         double entryPrice();
@@ -78,6 +86,8 @@ public final class MomentumTrader {
     /** An entry that waits for the engine to be flat. */
     private record Wish(int side, Instant notBefore, Instant until) {}
 
+    /** COMBINED: up to 5 contracts with a stop at a fixed distance, instead of 1 at a share of the price. */
+    private final boolean combined;
     private final NoiseAreaMomentum rules = new NoiseAreaMomentum();
     private final Engine engine;
     /** When the last MNQ candle arrived, by the engine's clock. */
@@ -108,20 +118,36 @@ public final class MomentumTrader {
     private double riskUsd;
     private double realizedBefore;
 
+    /** Survives a restart; null = nothing to remember (COMBINED keeps its own state). */
+    private final DayStateFile file;
+    /** What {@link #file} held at the start, until the first day has begun. */
+    private Map<String, String> saved = Map.of();
+
+    /** {@code live.strategy=COMBINED}: when the day ends is decided outside, for both strategies together. */
+    public static MomentumTrader forCombined(Engine engine) { return new MomentumTrader(engine, false, 0, null, true); }
+
     /**
      * @param profitLock     {@code momentum.profitLock}
      * @param maxDailyProfit {@code momentum.maxDailyProfit} in $, before fees (the engine does not track them); 0 = off
+     * @param state          where the day is remembered across a restart
      */
-    public MomentumTrader(Engine engine, boolean profitLock, double maxDailyProfit) {
+    public MomentumTrader(Engine engine, boolean profitLock, double maxDailyProfit, java.nio.file.Path state) {
+        this(engine, profitLock, maxDailyProfit, new DayStateFile(state), false);
+    }
+
+    private MomentumTrader(Engine engine, boolean profitLock, double maxDailyProfit, DayStateFile file, boolean combined) {
         this.engine = engine;
+        this.combined = combined;
+        this.file = file;
         this.lockEnabled = profitLock;
         this.maxDailyProfit = maxDailyProfit > 0 ? maxDailyProfit : 0;
+        if (lockEnabled || this.maxDailyProfit > 0) saved = file.load();
     }
 
     public void seed(List<Candle> thirtyMinuteBars) { rules.seed(thirtyMinuteBars); }
 
     /** Every MNQ candle, replayed or live. Only a live one can lead to an order. */
-    public void onCandle(Candle c) {
+    public synchronized void onCandle(Candle c) {
         if (!SYMBOL.equals(c.getSymbol()) || c.isPartial()) return;
         lastArrival = engine.now();
         int held = Integer.signum(engine.position());
@@ -133,6 +159,7 @@ public final class MomentumTrader {
         boolean closedNow = d != null && engine.isLive(d.lastCandle()) && act(d, held, t);
         if (!closedNow) closeWhatIsLeft(t);
         enterOrWait(c);
+        saveDay();
     }
 
     /** No trades on holidays and early-close days; whatever is open is closed at the first candle. */
@@ -163,6 +190,7 @@ public final class MomentumTrader {
         if (why == null) why = profitLock(held, best, worst, c.getClose(), barCompleted);
         if (why == null) return false;
         doneForDay = true;
+        saveDay();   // before the close: a crash now must not re-open the day
         wish = null;
         log(why + ": no more trades today");
         if (engine.entryResting()) engine.cancelEntry("the day has ended", c.getTimestamp());
@@ -199,6 +227,7 @@ public final class MomentumTrader {
         earlierR = 0;
         riskUsd = 0;
         realizedBefore = realizedAtStart = engine.realizedPnl();
+        if (restoreDay()) return;
         boolean complete = firstCandle.toLocalTime().isBefore(NoiseAreaMomentum.OPEN.plusMinutes(30));
         lock = lockEnabled && complete ? new ProfitLock() : null;
         if (complete) return;
@@ -207,8 +236,52 @@ public final class MomentumTrader {
         if (maxDailyProfit > 0) log("DAILY PROFIT STOP counts from now on: " + late);
     }
 
+    /** @return true when the file knows {@link #day}: the engine was restarted during it */
+    private boolean restoreDay() {
+        Map<String, String> m = saved;
+        saved = Map.of();
+        if (m.isEmpty()) return false;
+        try {
+            if (!LocalDate.parse(m.getOrDefault("day", "")).equals(day)) return false;
+            double realized = DayStateFile.number(m, "realized"), before = DayStateFile.number(m, "earlierR");
+            double risk = DayStateFile.number(m, "riskUsd"), latest = DayStateFile.number(m, "latestTrade");
+            boolean done = DayStateFile.flag(m, "done"), locked = DayStateFile.flag(m, "lock");
+            double best = locked ? DayStateFile.number(m, "best") : 0;
+            double floor = m.containsKey("floor") ? DayStateFile.number(m, "floor") : Double.NaN;
+            realizedAtStart -= realized;
+            realizedBefore -= latest;
+            earlierR = before;
+            riskUsd = risk;
+            doneForDay = done;
+            lock = lockEnabled && locked ? new ProfitLock(best, floor) : null;
+            log(String.format(Locale.ROOT, "restarted during the day: $%.2f booked today so far, %s%s", realized,
+                    done ? "the day HAS ENDED: no more trades" : "the day goes on",
+                    lockEnabled && lock == null ? ", PROFIT LOCK off today" : ""));
+            return true;
+        } catch (RuntimeException e) {
+            file.discard(e.getMessage());
+            return false;
+        }
+    }
+
+    /** After every candle, and once more when the engine stops. */
+    public synchronized void saveDay() {
+        if (day == null || (!lockEnabled && maxDailyProfit == 0)) return;
+        Map<String, String> m = new TreeMap<>();
+        m.put("day", day.toString());
+        m.put("done", String.valueOf(doneForDay));
+        m.put("realized", String.valueOf(engine.realizedPnl() - realizedAtStart));
+        m.put("latestTrade", String.valueOf(engine.realizedPnl() - realizedBefore));
+        m.put("earlierR", String.valueOf(earlierR));
+        m.put("riskUsd", String.valueOf(riskUsd));
+        m.put("lock", String.valueOf(lock != null));
+        if (lock != null) m.put("best", String.valueOf(lock.best()));
+        if (lock != null && !Double.isNaN(lock.floor())) m.put("floor", String.valueOf(lock.floor()));
+        file.save(m);
+    }
+
     private boolean dayEnded(Instant t) {
-        return doneForDay && t.atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate().equals(day);
+        return engine.stopped() || doneForDay && t.atZone(NoiseAreaMomentum.NEW_YORK).toLocalDate().equals(day);
     }
 
     /** Today's result in R with the open position valued at {@code price}. */
@@ -233,11 +306,13 @@ public final class MomentumTrader {
         closing = 0;
         int want = dayEnded(t) ? 0 : d.want();
         boolean change = want != held;
+        String other = held == 0 && want != 0 ? engine.otherTrade() : null;
         String action = !change ? (held == 0 ? "stay flat" : "keep")
+                : other != null ? "SKIPPED: " + other
                 : held == 0 ? "enter" : want == 0 ? "close" : "close, then enter the other side";
         log(String.format(Locale.ROOT, "%s close %.2f | upper %.2f | lower %.2f | vwap %.2f | have %s, want %s -> %s",
                 newYork(d.at()), d.close(), d.upper(), d.lower(), d.vwap(), name(held), name(want), action));
-        if (!change) return false;
+        if (!change || other != null) return false;
         // After a close the entry waits for a later candle, so that the closing order is done first.
         if (want != 0) wish = new Wish(want, held == 0 ? t : t.plusMillis(1), d.at().plus(ENTRY_WINDOW));
         if (held == 0) return false;
@@ -267,6 +342,12 @@ public final class MomentumTrader {
         }
         sentCandles = -1;
         if (wish == null || c.getTimestamp().isBefore(wish.notBefore)) return;
+        String other = engine.stopped() ? "no more trades today" : engine.otherTrade();
+        if (other != null) {
+            log("no entry: " + other);
+            wish = null;
+            return;
+        }
         String busy = engine.busy();
         if (!engine.now().isBefore(wish.until)) {
             log("no entry: the 5 minutes after the decision are over" + (busy == null ? "" : " (" + busy + ")"));
@@ -280,13 +361,19 @@ public final class MomentumTrader {
         }
     }
 
-    /** One contract, or null (logged) when the risk budget is too small for a stop the strategy was tested with. */
+    /** Null (logged) when the risk budget is too small for a stop the strategy was tested with. */
     private StrategySignalEvent entry(Candle c, int side) {
         double limit = round(c.getClose() + side * THROUGH_MARKET_TICKS * TICK);
         double budget = engine.riskPerTrade();
+        int contracts = combined ? CombinedLimits.contracts(CombinedLimits.MOMENTUM_STOP_POINTS, budget) : 1;
+        if (contracts < 1) {
+            log(String.format(Locale.ROOT, "no entry: $%.0f a trade is not enough for one contract with a stop of %.0f points",
+                    budget, CombinedLimits.MOMENTUM_STOP_POINTS));
+            return null;
+        }
         double budgetTicks = Math.floor(budget / TICK_VALUE + 1e-9) - 1;   // one tick inside: the risk engine must accept it
-        double stopPoints = TICK * Math.min(budgetTicks, Math.floor(limit * STOP_SHARE / TICK + 1e-9));
-        if (stopPoints < limit * MIN_STOP_SHARE) {
+        double stopPoints = combined ? CombinedLimits.MOMENTUM_STOP_POINTS : TICK * Math.min(budgetTicks, Math.floor(limit * STOP_SHARE / TICK + 1e-9));
+        if (!combined && stopPoints < limit * MIN_STOP_SHARE) {
             log(String.format(Locale.ROOT, "no entry: $%.0f a trade allows a stop of only %.2f points, less than 0.30%% of %.2f"
                     + " (never tested that tight)", budget, stopPoints, limit));
             return null;
@@ -295,12 +382,12 @@ public final class MomentumTrader {
         double target = round(limit * (1 + side * TARGET_SHARE));
         earlierR = dayR(0, 0);
         realizedBefore = engine.realizedPnl();
-        riskUsd = stopPoints / TICK * TICK_VALUE;
-        String what = String.format(Locale.ROOT, "MOMENTUM %s 1 %s limit %.2f stop %.2f (%.2f points, $%.2f)",
-                name(side), SYMBOL, limit, stop, stopPoints, riskUsd);
+        riskUsd = contracts * stopPoints / TICK * TICK_VALUE;
+        String what = String.format(Locale.ROOT, "MOMENTUM %s %d %s limit %.2f stop %.2f (%.2f points, $%.2f)",
+                name(side), contracts, SYMBOL, limit, stop, stopPoints, riskUsd);
         log("entry: " + what);
         return new StrategySignalEvent(side > 0 ? SignalType.LONG_ENTRY : SignalType.SHORT_ENTRY, SYMBOL,
-                side > 0 ? OrderSide.BUY : OrderSide.SELL, limit, stop, target, what, TradeTier.TIER_2, 1,
+                side > 0 ? OrderSide.BUY : OrderSide.SELL, limit, stop, target, what, TradeTier.TIER_2, contracts,
                 Math.abs(target - limit) / stopPoints, new double[0][], false, c.getTimestamp()).from(LiveStrategy.MOMENTUM);
     }
 
@@ -324,13 +411,18 @@ public final class MomentumTrader {
 
     /** For the boot summary. */
     public String status() {
+        return String.format(Locale.ROOT, "MOMENTUM (1 %s, stop 0.45%% of price but at most $%.0f, profit lock %s, daily profit stop %s, %s", SYMBOL,
+                engine.riskPerTrade(), lockEnabled ? "on" : "off",
+                maxDailyProfit > 0 ? String.format(Locale.ROOT, "$%.0f", maxDailyProfit) : "off", history());
+    }
+
+    /** "14/14 days of history)" and what keeps it from trading; a text with MISSING means that it cannot. */
+    public String history() {
         int days = rules.daysOfHistory(engine.now());
         String history = days + "/" + NoiseAreaMomentum.HISTORY_DAYS + " days of history";
         LocalDate next = nextSession(engine.now());
         String holiday = UsMarketHolidays.nameOf(next);
-        return String.format(Locale.ROOT, "MOMENTUM (1 %s, stop 0.45%% of price but at most $%.0f, profit lock %s, daily profit stop %s, %s)%s%s", SYMBOL,
-                engine.riskPerTrade(), lockEnabled ? "on" : "off",
-                maxDailyProfit > 0 ? String.format(Locale.ROOT, "$%.0f", maxDailyProfit) : "off", history,
+        return String.format(Locale.ROOT, "%s)%s%s", history,
                 holiday == null ? "" : " NO TRADES on " + next + ": " + holiday,
                 days < NoiseAreaMomentum.HISTORY_DAYS ? " MISSING HISTORY: it will not trade" : "");
     }
