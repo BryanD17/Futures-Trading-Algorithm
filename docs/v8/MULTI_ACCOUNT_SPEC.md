@@ -246,3 +246,30 @@ Owner steps after merge are listed in `docs/v8/START_HERE_V8.md` (written in PR 
 9. **Widening the access policy at runtime** is recorded in `accounts.json` and applied at the next start by
    `AccountAccess`: the `SIMULATED` override counts only when it was in the file when the registry loaded; a `PRACTICE`
    override counts at once. The properties file alone still works exactly as before V8.
+
+### PR 2 (`feat/v8-02-tss`), 28 Dec 2026
+
+1. **`tss.targetDollars` defaults to 500 and `tss.stopDollars` to 1667**, not 250 / 1000. The table's 250 / 1000 are the
+   figures of the 12-contract test (10.42 / 41.67 points); the default `tss.contracts=20` and the boot line agreed for the
+   PR ("target $500 / stop $1,667 a trade") describe the 20-contract configuration that produced the 2026 month-by-month
+   result. At 20 contracts the points are 12.5 and 41.75 (tick-rounded, $1,670 at the stop). Dollars stay the primary keys.
+2. **`tss.targetPoints` and `tss.stopPoints` are not keys.** They are derived from the dollars and the contracts and printed
+   in the boot summary; two ways to set the same distance would let them disagree.
+3. **LIVE on the single-account runner refuses to start when one stop risks more than the account's daily loss limit**
+   ($1,000 in `RiskLimits.topstep50k`), with the reason. The spec gives a TSS account only the MLL and the `tss.*` limits;
+   that needs the per-account `LiveRiskPath` of PR 4. Until then the runner's DLL stands, and a $1,670 stop could never pass
+   its risk engine, so the start fails loudly instead of every entry failing quietly. SHADOW is unaffected.
+4. **The R:R floor is 0 for a LIVE TSS account** (`TssConfig.riskLimits`): the target is smaller than the stop by design;
+   the engine's other checks (DLL, MLL, contract caps, 14:45 CT block, news pause) stay.
+5. **No leg decides at or after 16:00 ET** (a trade opened at 16:05 would be closed at 16:10), and the 16:10 flat and this
+   rule apply between 16:00 and 18:00 only: 20:00 belongs to the next trading day.
+6. **"Stop-outs" in `tss.stopAfterLosses` are losing trades of any size**, including a loss at the 16:10 flat or the maximum
+   hold; in LIVE the engine does not say which order closed a trade, only what it booked.
+7. **Weekends and US exchange holidays / early-close days have no legs**, as in MOMENTUM; the Asia window on the evening
+   before a holiday belongs to that holiday's trading day and is skipped.
+8. **Phase accounting lives in `TssPhaseState` behind `TssPhaseTracker`** (target $3,000, consistency 55% informational),
+   persisted inside `tss.<key>.state` under `phase.*`; PR 4 swaps in the fleet core's `PhaseTracker`. The entry gate is the
+   local `TssEntryGate` (`allow(accountKey, root, side)`), default allow; PR 4 adapts `EntryGate` to it.
+9. **An open trade at the last stop whose result is unknown at the restart ends the day** (`UNKNOWN RESULT`), like
+   COMBINED; in SHADOW too, because the candles in between were not seen. Switching `tss.mode` drops the saved day and
+   phase: shadow dollars are not real ones.

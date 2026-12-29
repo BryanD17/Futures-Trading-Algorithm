@@ -97,10 +97,13 @@ public class LiveEngineRunner {
 
     /** The one strategy whose signals may become orders. An unreadable value throws here, before any connection. */
     private final LiveStrategy liveStrategy = LiveStrategy.fromConfig();
-    /** Null under {@code live.strategy=V7}. */
+    /** Null under {@code live.strategy=V7} and {@code TSS}. */
     private final MomentumTrader momentum;
     /** Shared size and daily limits; null unless {@code live.strategy=COMBINED}. */
     private final com.topstep.trading.risk.CombinedLimits combined;
+    // V8 (docs/v8/TSS.md): live.strategy=TSS on the single account "A"; both null otherwise. PR 4 routes one per account.
+    private final com.topstep.trading.strategy.tss.TssConfig tssConfig;
+    private final com.topstep.trading.strategy.tss.TssTrader tss;
 
     /** V5 Agent 01 wiring check: set at the first candle this runner sees. */
     private final AtomicBoolean firstCandleSeen = new AtomicBoolean(false);
@@ -273,6 +276,9 @@ public class LiveEngineRunner {
                 .maxDailyLoss(combined.settings().maxDailyLoss())
                 .maxContracts(com.topstep.trading.risk.CombinedLimits.MAX_CONTRACTS)
                 .build();
+        // V8: TSS sizes its own trade (tss.contracts, tss.stopDollars); in LIVE the per-trade budget follows it, the account rails stay.
+        this.tssConfig = liveStrategy == LiveStrategy.TSS ? com.topstep.trading.strategy.tss.TssConfig.fromConfig() : null;
+        if (tssConfig != null) this.riskLimits = tssConfig.riskLimits(this.riskLimits);
         riskLimits = this.riskLimits;
 
         if (isExpressAccount) {
@@ -421,7 +427,8 @@ public class LiveEngineRunner {
             }
         }
 
-        this.momentum = liveStrategy == LiveStrategy.V7 ? null : newMomentumTrader();
+        this.momentum = liveStrategy == LiveStrategy.V7 || liveStrategy == LiveStrategy.TSS ? null : newMomentumTrader();
+        this.tss = tssConfig == null ? null : newTssTrader();   // V8
 
         // Chart-in-memory wiring: register tradeable instruments' tick sizes
         // (sourced from InstrumentCharacteristics — never invented values).
@@ -463,6 +470,7 @@ public class LiveEngineRunner {
                     enforceCombinedLimits(c);   // first, so that a decision of the same candle sees an ended day
                 }
                 if (momentum != null) momentum.onCandle(c);   // replayed ones too: they build today's bars
+                if (tss != null) tss.onCandle(c);             // V8: same, replayed candles build the 5m bars only
             });
             stdvOteMultiEngine.setChartEngine(chartEngine);
             stdvOteMultiEngine.setIctLibEngine(ictLibEngine);
@@ -502,8 +510,8 @@ public class LiveEngineRunner {
         eventBus.subscribe(StrategySignalEvent.class, this::handleStrategySignal);
         // AGENT-05.3: the setup that emitted an entry ended — cancel the
         // still-unfilled entry at the broker (order TTL stays the backstop).
-        // Under MOMENTUM a V7 setup owns no order, so its end must not cancel the momentum entry.
-        if (momentum == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
+        // Under MOMENTUM (and V8 TSS) a V7 setup owns no order, so its end must not cancel the momentum entry.
+        if (momentum == null && tss == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
         if (combined != null) {
             eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, e -> {
                 if (v7HasTheTrade()) handleSetupCancelled(e);
@@ -743,6 +751,7 @@ public class LiveEngineRunner {
             if (momentum != null) {
                 scheduler.scheduleAtFixedRate(this::checkMomentumFeed, 30, 30, TimeUnit.SECONDS);
             }
+            if (tss != null) scheduler.scheduleAtFixedRate(this::checkTssClock, 30, 30, TimeUnit.SECONDS);   // V8
 
             // Schedule stale order cleanup (every 30 seconds)
             // Cancels orders older than 90 minutes OR when killzone is CLOSING
@@ -981,6 +990,7 @@ public class LiveEngineRunner {
         System.out.println(BootSummary.of(
                 connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(),
                 combined != null ? combined.status(clock.instant(), riskLimits.getRiskPerTrade()) + ", momentum: " + momentum.history().replaceFirst("\\)", "")
+                        : tss != null ? tss.status()   // V8
                         : momentum == null ? liveStrategy.name() : momentum.status(), entryPlanner.settings(),
                 entryPlanner.advisors().status(clock.instant(),
                         stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : List.of(DEFAULT_SYMBOL)),
@@ -1001,6 +1011,29 @@ public class LiveEngineRunner {
         if (combined != null) return MomentumTrader.forCombined(new MomentumEngine());
         return new MomentumTrader(new MomentumEngine(), config.getBoolean("momentum.profitLock", false),
                 config.getDouble("momentum.maxDailyProfit", 0), orderStore.resolveSibling("momentum.state"));
+    }
+
+    // ── V8: live.strategy=TSS (docs/v8/TSS.md) ──────────────────────────
+
+    /** Built like the momentum trader: the same engine view, the same preconditions, state next to the order store. */
+    private com.topstep.trading.strategy.tss.TssTrader newTssTrader() {
+        if (stdvOteMultiEngine == null || !stdvOteMultiEngine.getActiveSymbols().contains(com.topstep.trading.strategy.tss.TssTrader.SYMBOL)
+                || !(connector instanceof BracketBroker)) {
+            throw new IllegalStateException("live.strategy=TSS needs engine.multiInstrument=true with "
+                    + com.topstep.trading.strategy.tss.TssTrader.SYMBOL + " in stdvote.symbols.active");
+        }
+        if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
+            throw new IllegalStateException("live.strategy=TSS needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
+        }
+        return new com.topstep.trading.strategy.tss.TssTrader(new MomentumEngine(), tssConfig, "A", orderStore.toAbsolutePath().getParent());
+    }
+
+    void checkTssClock() {
+        try {
+            if (running.get()) tss.tick();
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.tssClock", e);
+        }
     }
 
     // ── live.strategy=COMBINED ──────────────────────────────────────────
@@ -1123,11 +1156,15 @@ public class LiveEngineRunner {
         return l.toBuilder().maxDailyLoss(l.getMaxDailyLoss() + l.getRiskPerTrade()).profitTarget(0).build();
     }
 
-    /** The narrow view of this runner that the momentum strategy works with. */
-    private final class MomentumEngine implements MomentumTrader.Engine {
+    /** The narrow view of this runner that the momentum strategy works with; V8: TSS gets the same view. */
+    private final class MomentumEngine implements MomentumTrader.Engine, com.topstep.trading.strategy.tss.TssTrader.Engine {
         private static final String SYMBOL = MomentumTrader.SYMBOL;
 
         @Override public Instant now() { return clock.instant(); }
+
+        @Override public void telemetry(com.topstep.trading.event.GateDecisionEvent event) {   // V8
+            com.topstep.trading.event.EngineTelemetry.publish(eventBus, event);
+        }
 
         @Override public boolean isLive(Instant candleTime) { return LiveEngineRunner.this.isLive(candleTime); }
 
@@ -1406,7 +1443,8 @@ public class LiveEngineRunner {
             return;
         }
 
-        boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM;
+        // V8: a TSS entry takes the momentum path (one limit through the market, no ladder, no advisor).
+        boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM || signal.getStrategy() == LiveStrategy.TSS;
         // V7 setups get the news pause from their advisors; momentum and COMBINED use none, so the pause is asked here.
         String newsPause = isMomentum || combined != null ? entryPlanner.advisors().entryBlock(clock.instant()) : null;
         if (newsPause != null) {
@@ -2055,7 +2093,7 @@ public class LiveEngineRunner {
             return;
         }
 
-        if (momentum != null && killSwitchActive.get() && !accountState.getPositions().isEmpty()) {
+        if ((momentum != null || tss != null) && killSwitchActive.get() && !accountState.getPositions().isEmpty()) {
             flattenAllPositions("Kill switch, repeated: the first close failed");
             return;
         }
@@ -2232,8 +2270,8 @@ public class LiveEngineRunner {
 
         // Check current killzone phase
         KillzonePhase currentPhase = killzoneClock.getKillzonePhase(now);
-        // Killzones are a V7 rule; a momentum entry ends after 3 candles anyway.
-        boolean killzoneRule = momentum == null || v7HasTheTrade();
+        // Killzones are a V7 rule; a momentum (or V8 TSS) entry ends after a few candles anyway.
+        boolean killzoneRule = (momentum == null && tss == null) || v7HasTheTrade();
         boolean isKillzoneClosing = killzoneRule && (currentPhase == KillzonePhase.CLOSING);
         boolean isOutsideKillzone = killzoneRule && !killzoneClock.isInKillzone(now);
 
@@ -2379,7 +2417,7 @@ public class LiveEngineRunner {
             for (Position position : accountState.getPositions().values()) {
                 if (position.getQuantity() != 0) {
                     String symbol = position.getSymbol();
-                    if (momentum != null) {
+                    if (momentum != null || tss != null) {   // V8: TSS closes the same way, the stop stays until the close is accepted
                         if (closeKeepingTheStop(position, reason)) symbolsToFlatten.add(symbol);
                         continue;
                     }
@@ -2421,11 +2459,15 @@ public class LiveEngineRunner {
 
     /** Before the connection goes: the result of the last close belongs into the saved day. Fills are polled every 2 s. */
     private void saveDayOnStop() {
-        if (momentum == null) return;
+        if (momentum == null && tss == null) return;
         try {
             for (long end = System.nanoTime() + BOOK_ON_STOP_MS * 1_000_000; unbookedCloses.get() > 0 && System.nanoTime() < end; ) Thread.sleep(50);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        if (tss != null) {   // V8
+            tss.onStop();
+            return;
         }
         momentum.saveDay();
         if (combinedResumed) combined.exposed(openTrade() != null || unbookedCloses.get() > 0);
@@ -2585,7 +2627,7 @@ public class LiveEngineRunner {
         // submitting new market orders during shutdown.
         if (!accountState.getPositions().isEmpty()) {
             System.out.println("⚠️  Positions still open - cancelling protection and clearing state (no flatten orders)");
-            if (momentum != null) {
+            if (momentum != null || tss != null) {
                 System.err.println("❌ A position could not be closed. Its stop stays at the broker: close it in TopstepX.");
             } else if (bracketManager != null) {
                 bracketManager.cancelAllBrackets("Engine shutdown");
@@ -2621,6 +2663,10 @@ public class LiveEngineRunner {
 
         // Print and persist the session journal
         List<Trade> sessionTrades = executionEngine.getCompletedTrades();
+        if (tss != null && !tss.shadowTrades().isEmpty()) {   // V8: shadow trades go to the journal too, marked SHADOW
+            sessionTrades = new ArrayList<>(sessionTrades);
+            sessionTrades.addAll(tss.shadowTrades());
+        }
         journalService.onSessionEnd(sessionTrades);
 
         // V7: last, because it waits up to 20 s for its own exits.
