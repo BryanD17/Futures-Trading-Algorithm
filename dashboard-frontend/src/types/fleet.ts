@@ -104,6 +104,19 @@ export interface HedgeStatus {
   positions: HedgeLedgerPosition[];
   blocksToday: number;
   lastEvent: HedgeEvent | null;
+  /**
+   * Not in spec section 6 (see "Deviations"): the panel's settings read-out
+   * (groups, reconcile seconds, auto-flatten). Optional; the dashboard shows
+   * the spec defaults marked "engine did not report" when it is absent.
+   */
+  settings?: HedgeSettings;
+}
+
+export interface HedgeSettings {
+  /** Correlation groups, e.g. [["MNQ","NQ"],["MES","ES"]]. */
+  groups: string[][];
+  reconcileSeconds: number;
+  autoFlatten: boolean;
 }
 
 /** Flat field map in a change-log line: assignment fields, `policy`, `payout`, ... */

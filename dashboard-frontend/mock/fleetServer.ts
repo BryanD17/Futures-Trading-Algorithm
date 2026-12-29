@@ -71,17 +71,21 @@ export function fleetMockPlugin(opts: FleetMockPluginOptions = {}): Plugin {
             state.serveStrategies = url.searchParams.get('serve') !== 'false'
             return sendJson(res, 200, { serveStrategies: state.serveStrategies })
           }
-          if (requested && requested !== state.scenario) {
+          const isApi = url.pathname.startsWith('/api/')
+          // A document load with ?scenario= always starts that scenario fresh
+          // (reload = reset); on /api requests it only switches when different.
+          if (requested && (!isApi || requested !== state.scenario)) {
             state.reset(requested)
             server.config.logger.info(`[fleet-mock] scenario -> ${requested}`)
           }
-          if (!url.pathname.startsWith('/api/')) return next()
+          if (!isApi) return next()
 
           state.tick()
           const body = req.method === 'GET' ? undefined : await readBody(req)
           const out = state.handle(req.method ?? 'GET', url.pathname, url.searchParams, body)
-          if (!out) return next()
-          sendJson(res, out.status, out.body)
+          // Never let an unknown /api path fall through to Vite's SPA fallback:
+          // the legacy panels would receive index.html with a 200 and crash.
+          sendJson(res, out?.status ?? 404, out?.body ?? { reason: `Not served by the fleet mock: ${url.pathname}` })
         })().catch(next)
       })
 

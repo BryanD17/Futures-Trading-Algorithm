@@ -387,6 +387,7 @@ export class FleetMockState {
       positions,
       blocksToday,
       lastEvent: this.events.length ? this.events[this.events.length - 1] : null,
+      settings: { groups: [['MNQ', 'NQ'], ['MES', 'ES']], reconcileSeconds: 30, autoFlatten: true },
     }
   }
 
