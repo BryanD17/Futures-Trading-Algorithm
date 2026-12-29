@@ -70,10 +70,12 @@ Every value is checked at the start. A number that cannot be read, a window that
 `SHADOW` or `LIVE`: the engine stops with the reason instead of guessing. `tss.targetPoints` and `tss.stopPoints` are
 not keys: the points follow from the dollars and the contracts and are printed in the boot summary line.
 
-**LIVE on one account, today:** the engine enforces a $1,000 daily loss limit for the account. One stop risks $1,670, so
-`tss.mode=LIVE` refuses to start with the defaults until V8 PR 4 gives each account its own limits. It starts when the stop
-fits under $1,000: at the tested 41.75 points that is `tss.contracts=11`, `tss.stopDollars=917`, `tss.targetDollars=275`.
-SHADOW is not affected.
+**LIVE on one account (`live.strategy=TSS`, no `accounts.keys`):** the engine enforces a $1,000 daily loss limit for the
+account. One stop risks $1,670, so `tss.mode=LIVE` refuses to start with the defaults. It starts when the stop fits under
+$1,000: at the tested 41.75 points that is `tss.contracts=11`, `tss.stopDollars=917`, `tss.targetDollars=275`. SHADOW is
+not affected. **As the TSS account of the fleet (`accounts.B.strategy=TSS`, V8 PR 4)** the account has its own limits,
+the $2,000 maximum loss (or `tss.maxDailyLoss` when set) and the `tss.*` day limits, so the defaults start in LIVE; the
+hedge interlock is asked before every leg, in SHADOW too ([START_HERE_V8.md](START_HERE_V8.md)).
 
 ## What SHADOW means
 

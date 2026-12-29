@@ -476,7 +476,19 @@ public final class FleetEngineRunner {
         }
     }
 
-    // ── GET /api/strategies/today (dashboard deviation 1) ───────────────
+    /** The CLI's LIVE mode with {@code accounts.keys} set (the dashboard goes through {@link EngineFacade#startLive()}). */
+    public static void run() {
+        Fleet fleet = EngineFacade.getInstance().getFleet();
+        FleetEngineRunner runner = new FleetEngineRunner(fleet, 50_000.0, com.topstep.trading.strategy.stdvote.ScalpConfig.activeRiskLimits());
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("\nReceived shutdown signal...");
+            runner.emergencyShutdown("System shutdown signal");
+        }));
+        runner.start();
+        if (runner.getStartFailure() != null) throw new IllegalStateException(runner.getStartFailure());
+    }
+
+    // ── GET /api/strategies/today  (dashboard deviation 1) ───────────────
 
     /** One {@code StrategyDay} per strategy (MM, TSS): accounts, windows, today's decisions and legs. */
     public List<Map<String, Object>> strategiesToday() {

@@ -145,7 +145,8 @@ engine controls do today, and **409** when the engine refuses.
 
 ## What PR 4 plugs in
 
-`EngineFacade.getFleet()` is the entry point. For each account the runner:
+Done in PR 4 (`FleetEngineRunner`, see the PR 4 deviations in the spec and [START_HERE_V8.md](START_HERE_V8.md)); the
+list stays as the map of the wiring. `EngineFacade.getFleet()` is the entry point. For each account the runner:
 
 1. `fleet.bind(key, AccountFeed)`: balance, P&L, the open position, the `PhaseTracker`, how to flatten;
 2. `fleet.setFlattener(...)` once, `fleet.setEventBus(bus)`;
@@ -156,8 +157,9 @@ engine controls do today, and **409** when the engine refuses.
 6. `PhaseTracker.migrateLegacy(dir.resolve("combined.state"), PhaseTracker.stateFile(dir, "combined", "A"))` once, and
    per-account state files from then on.
 
-Until then the facade binds the single running account under the registry's first key, and the LIVE runner's own
-broker view reaches the ledger (`// V8` in `LiveEngineRunner.brokerView`).
+Without `accounts.keys` the facade binds the single running account under the registry's first key, and the LIVE
+runner's own broker view reaches the ledger (`// V8` in `LiveEngineRunner.brokerView`); the gate is not asked (the
+single-account engine behaves as before V8).
 
 ## How to test
 
