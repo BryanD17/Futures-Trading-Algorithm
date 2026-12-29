@@ -1,5 +1,9 @@
 # Start here (Mac, Topstep practice account)
 
+> **V8 (two accounts, one engine):** this page is for one account. To run model 1 on one practice account and the
+> Tri-Session Scalp on a second one, with the hedge interlock and the Accounts dashboard, read this page first and then
+> [docs/v8/START_HERE_V8.md](../v8/START_HERE_V8.md). Without `accounts.keys` in `engine.properties` nothing changes.
+
 The program on your Mac trades up to 5 MNQ contracts, one trade at a time, on your **Topstep practice account** through the
 TopstepX API. It uses **model 1**: the momentum strategy and V7 share the account, with daily limits for the evaluation and the funded
 phase. Read [MODEL1.md](MODEL1.md) first; momentum itself is explained in [MOMENTUM.md](MOMENTUM.md). TradingView is a separate path (`docs/RUNBOOK_TRADINGVIEW.md`); you do not need it here.

@@ -187,7 +187,11 @@ public final class FleetEngineRunner {
                 slot.runner.flattenAccount("HEDGE: " + reason);
             });
 
-            for (AccountConfig a : accounts) {
+            // The MM account starts first and is the primary (the legacy views show it); the others follow in key order.
+            List<AccountConfig> ordered = new ArrayList<>();
+            for (AccountConfig a : accounts) if (a.enabled() && a.strategy() == StrategyKind.MM) ordered.add(a);
+            for (AccountConfig a : accounts) if (!ordered.contains(a)) ordered.add(a);
+            for (AccountConfig a : ordered) {
                 lastStrategy.put(a.key(), a.strategy());
                 if (a.enabled() && a.strategy() != StrategyKind.NONE) startSlot(a, factory);
                 else fleet.bind(a.key(), watchedFeed(a));

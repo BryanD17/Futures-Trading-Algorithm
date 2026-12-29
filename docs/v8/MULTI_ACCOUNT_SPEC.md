@@ -285,3 +285,52 @@ Owner steps after merge are listed in `docs/v8/START_HERE_V8.md` (written in PR 
 7. **WS frames: both wire shapes accepted.** Section 6 says the stream "gains `accounts`, `hedge` frames"; the dashboard accepts them inline on the existing `account_update` frame (`{..., accounts: [...], hedge: {...}}`) and as separate `{type:'accounts', accounts}` / `{type:'hedge', hedge | status}` frames. The Java side can pick either; inline on the existing one-second broadcast is the smaller change.
 8. **Access confirm name when nothing is affected.** `PATCH /api/fleet/access {policy:'SIMULATED'}` with no COMBINE/XFA account configured: the mock (and the dialog) accept any configured account's name or id, so the operator can widen the policy first and set classes afterwards. The engine should do the same rather than refuse with no way forward.
 9. **Interlock light, amber reading.** Section 7.1 gives "green = reconciled < 60 s and no block in the last hour; amber = blocks today". A block earlier today but more than an hour ago is amber (the stricter reading), as is a ledger not reconciled within 60 s that is not yet `stale`.
+
+### PR 4 (`feat/v8-04-wire`), Dec 28 2026 ([START_HERE_V8.md](START_HERE_V8.md))
+
+1. **One account runs model 1 (MM) per engine.** Model 1's V7 stack keeps per-symbol process-wide registries
+   (`StdvOteRegistry`, `BiasVoteEngine`, `OteAgreementStats`, ...); two instances in one JVM would feed each other's state.
+   `MM` on more than one enabled account is refused at the start ("accounts [A, B] are all MM"). A TSS account runs a
+   **lean** runner: no V7 stack, no SMT feeds, MNQ candles and the order path only (section 2.3 said "its own strategy
+   instance"; it did not say which parts of the runner).
+2. **"One `TopstepSession`" is `TopstepConnector.forAccount(id)`.** No new session class: the first connector owns the
+   login, the token refresh, the order-flow stream and one market-data poll per symbol; a child connector for each other
+   account resolves and guards its own id at `connect()`, polls its own fills and puts its own id on every order. A child
+   that subscribes after the owner's backfill gets every candle delivered so far replayed (up to 60,000 a symbol), so the
+   second account warms up like the first. The session connector resolves the **first enabled account id** (it needs one
+   to resolve); the credentials file's `accountId` is not used once `accounts.keys` is set, but the line must stay (the
+   loader requires it).
+3. **The entry gate is asked in two places** (3.2): every signal passes `HedgeInterlock.check` in
+   `LiveEngineRunner.handleStrategySignal` before the strategy-specific admission (gate name `HEDGE` in the telemetry,
+   reason `HEDGE: <interlock reason>`), and TSS asks it once more at its leg decision (`TSS_SKIP_GATE`), so a blocked leg
+   is skipped without an entry signal ever being built. The gate runs only for fleet accounts (`accounts.keys` set): the
+   single-account engine behaves as before (invariant 4), and without the fleet reconcile its ledger would be stale and
+   block everything.
+4. **The single-account engine keeps `combined.state`**, as PR 1 deviation 1 said; `combined.A.state` (with the one-time
+   rename of `combined.state`) is used when `accounts.keys` is set. The TSS account's phase lives in
+   **`tss-phase.<key>.state`** (the fleet core's `PhaseTracker`); `tss.<key>.state` stays the strategy's own day file
+   (FLEET_CORE.md listed `tss.<key>.state` for the tracker, TSS.md for the day file; one name cannot hold both).
+5. **A fleet TSS account's daily loss limit is the account's MLL** ($2,000, or `tss.maxDailyLoss` when set): section 4
+   gives a TSS account the MLL and the `tss.*` limits, and PR 2 deviation 3 refused `tss.mode=LIVE` on model 1's $1,000
+   day. The single-account `live.strategy=TSS` still refuses, as PR 2 says.
+6. **A strategy change is applied by the fleet runner's 5-second tick** (2.4 "the next decision tick"): the account's
+   runner is stopped and a new one started with the new strategy. The files of the strategy about to start are set aside
+   as `<file>.<UTC time>.bak` (phase at $0, fresh state file); a phase change keeps the files (the tracker starts the
+   phase at $0 itself when the saved phase differs); pause, resume and `enabled=false` keep them too. `enabled=false` on a
+   non-flat account flattens first, then disables (dashboard deviation 5 wanted Kill = flatten + disable).
+7. **The runner's own fills reach the ledger by a sync of its state**, not per event: after every entry, fill, close and
+   candle the account's open position and working entries (its ladder as one `ladder:<symbol>` row) are written to the
+   ledger (`position` / `flat` / `workingEntry` / `entryDone`), and the API reconcile replaces them every 30 s.
+8. **`GET /api/strategies/today` is served by the fleet engine only** (dashboard deviation 1): 404 without `accounts.keys`
+   or before the start, and the dashboard falls back as it already does. Legs come from the per-account runners: TSS shadow
+   trades and LIVE trades, `TSS_SKIP_*` rows (`TSS_SKIP_GATE` and `HEDGE` = `BLOCKED`), MM trades and `HEDGE` blocks, and
+   the open position as `OPEN`. MM decisions are one `MM_DECISION` telemetry row per half hour, new in this PR
+   (`MomentumTrader.Engine.telemetry`, a default no-op for other hosts).
+9. **Dashboard contract alignments in Java**: `HedgeStatus.settings.groups` is `string[][]` (`groupsText` keeps the
+   `MNQ,NQ;MES,ES` form), `ChangeLogEntry.before/after` are `{field: value}` maps (`field` is still sent),
+   `ledgerAgeSeconds` is `null` before the first reconcile and the dashboard shows "never reconciled" (its type is
+   `number | null` now).
+10. **The watched account (`NONE` or disabled)** has no runner: its balance comes from the session's last
+    `/Account/search`, its position from the ledger, and its Flatten answers 409 ("not run by this engine").
+11. **The facade's legacy views (Overview, Risk, ...) show the primary runner**: the MM account's when there is one,
+    else the first account that trades. The Accounts view is the fleet's.
