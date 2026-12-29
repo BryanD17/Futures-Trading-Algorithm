@@ -189,6 +189,7 @@ public final class TssTrader {
     /** After every live candle, and once more when the engine stops. */
     public synchronized void saveDay() {
         if (day == null) return;
+        phase.exposed(exposed);
         Map<String, String> m = new TreeMap<>();
         m.put("version", "1");
         m.put("mode", config.mode().name());
@@ -450,6 +451,7 @@ public final class TssTrader {
         saveDay();   // before any close: a crash now must not re-open the day
         log(why + ": no more trades until 17:00 Chicago time");
         telemetry(at, "DAY_ENDED", why, dayPnl, config.maxDailyProfit());
+        phase.dayEnded(why, day);
     }
 
     // ── the decision ────────────────────────────────────────────────────

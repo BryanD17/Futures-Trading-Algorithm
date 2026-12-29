@@ -52,6 +52,8 @@ public class EngineFacade {
     private PropFirmRiskEngine riskEngine;
     private SimEngineRunner simRunner;
     private LiveEngineRunner liveRunner;
+    /** V8: the N-account engine when {@code accounts.keys} is configured; its primary runner is {@link #liveRunner}. */
+    private FleetEngineRunner fleetRunner;
 
     // Chart-in-memory: registered by LiveEngineRunner / SimEngineRunner at
     // start. BACKTEST registers nothing, so the getter lazily returns an
@@ -330,15 +332,23 @@ public class EngineFacade {
 
     /** LIVE is running, or still connecting / loading history. */
     private boolean liveActive() {
-        return currentMode == Mode.LIVE && liveRunner != null
-                && (liveRunner.isRunning() || liveRunner.isStarting());
+        if (currentMode != Mode.LIVE) return false;
+        FleetEngineRunner f = fleetRunner;
+        if (f != null) return f.isRunning() || f.isStarting();
+        return liveRunner != null && (liveRunner.isRunning() || liveRunner.isStarting());
     }
 
     /** LIVE is connecting / loading history and does not trade yet. */
     public boolean isStarting() {
+        if (currentMode != Mode.LIVE) return false;
+        FleetEngineRunner f = fleetRunner;
+        if (f != null) return f.isStarting();
         LiveEngineRunner r = liveRunner;
-        return currentMode == Mode.LIVE && r != null && r.isStarting();
+        return r != null && r.isStarting();
     }
+
+    /** V8: the N-account engine, or null when LIVE runs one account (or nothing). */
+    public FleetEngineRunner getFleetRunner() { return fleetRunner; }
 
     /**
      * Start LIVE mode: the owner's Topstep account through the TopstepX API.
@@ -357,7 +367,11 @@ public class EngineFacade {
         }
 
         // V8: an invalid account configuration (spec 2.1 / 2.5) stops the start here, before any connection.
-        getFleet();
+        com.topstep.trading.fleet.Fleet f = getFleet();
+        if (f.registry().isConfiguredByKeys()) {
+            startFleet(f);
+            return;
+        }
 
         // Create and start new LIVE runner in background thread
         liveRunner = new LiveEngineRunner();
@@ -393,6 +407,27 @@ public class EngineFacade {
     }
 
     /**
+     * V8: {@code accounts.keys} is set — one engine, N accounts, one login. The primary runner registers the legacy
+     * views itself once it is up; the fleet views come from {@link #getFleet()}.
+     */
+    private void startFleet(com.topstep.trading.fleet.Fleet f) {
+        FleetEngineRunner runner = new FleetEngineRunner(f, 50_000.0, com.topstep.trading.strategy.stdvote.ScalpConfig.activeRiskLimits());
+        fleetRunner = runner;
+        liveRunner = null;
+        currentMode = Mode.LIVE;
+        Thread t = new Thread(runner::start, "LIVE-Fleet-Thread");
+        t.setDaemon(false);
+        t.start();
+        runner.awaitConnectedOrFailed(8_000);
+        String failure = runner.getStartFailure();
+        if (failure != null) {
+            fleetRunner = null;
+            currentMode = Mode.STOPPED;
+            throw new IllegalStateException("LIVE did not start: " + failure);
+        }
+    }
+
+    /**
      * Pause SIM mode.
      */
     public synchronized void pauseSim() {
@@ -412,6 +447,10 @@ public class EngineFacade {
     public synchronized void pauseLive() {
         if (currentMode != Mode.LIVE) {
             throw new IllegalStateException("Not in LIVE mode");
+        }
+        if (fleetRunner != null) {
+            fleetRunner.pause();
+            return;
         }
         if (liveRunner == null) {
             throw new IllegalStateException("LIVE runner not initialized");
@@ -454,6 +493,10 @@ public class EngineFacade {
         if (currentMode != Mode.LIVE) {
             throw new IllegalStateException("Not in LIVE mode");
         }
+        if (fleetRunner != null) {
+            fleetRunner.resume();
+            return;
+        }
         if (liveRunner == null) {
             throw new IllegalStateException("LIVE runner not initialized");
         }
@@ -481,7 +524,12 @@ public class EngineFacade {
         if (currentMode == Mode.SIM && simRunner != null) {
             simRunner.stop();
         }
-        if (currentMode == Mode.LIVE && liveRunner != null) {
+        if (currentMode == Mode.LIVE && fleetRunner != null) {
+            // V8: every account's runner, the reconcile and the login.
+            fleetRunner.activateKillSwitch("Engine stop requested");
+            fleetRunner.flattenAllPositions("Engine stop requested");
+            fleetRunner.emergencyShutdown("Engine stop requested");
+        } else if (currentMode == Mode.LIVE && liveRunner != null) {
             // LiveEngineRunner.stop() alone cancels the stops and leaves the
             // position open (H3): flatten first. Also covers a stop while loading.
             // The second flatten retries a close that failed under an earlier kill switch.
@@ -493,6 +541,7 @@ public class EngineFacade {
         currentMode = Mode.STOPPED;
         simRunner = null;
         liveRunner = null;
+        fleetRunner = null;
         unbindAccounts();   // V8
         // Drop the stopped engine's chart so /api/chart serves the honest
         // empty shape (warm=false) instead of a dead engine's stale memory
@@ -509,6 +558,10 @@ public class EngineFacade {
         if (currentMode != Mode.LIVE) {
             throw new IllegalStateException("Kill switch only available in LIVE mode");
         }
+        if (fleetRunner != null) {
+            fleetRunner.activateKillSwitch(reason);
+            return;
+        }
         if (liveRunner == null) {
             throw new IllegalStateException("LIVE runner not initialized");
         }
@@ -523,6 +576,10 @@ public class EngineFacade {
         if (currentMode != Mode.LIVE) {
             throw new IllegalStateException("Flatten only available in LIVE mode");
         }
+        if (fleetRunner != null) {
+            fleetRunner.flattenAllPositions(reason);
+            return;
+        }
         if (liveRunner == null) {
             throw new IllegalStateException("LIVE runner not initialized");
         }
@@ -534,7 +591,9 @@ public class EngineFacade {
      * Check if kill switch is active (LIVE mode).
      */
     public boolean isKillSwitchActive() {
-        return currentMode == Mode.LIVE && liveRunner != null && liveRunner.isKillSwitchActive();
+        if (currentMode != Mode.LIVE) return false;
+        if (fleetRunner != null) return fleetRunner.isKillSwitchActive();
+        return liveRunner != null && liveRunner.isKillSwitchActive();
     }
 
     // ==================== Query Operations ====================
@@ -654,6 +713,7 @@ public class EngineFacade {
             return simRunner != null && simRunner.isRunning();
         }
         if (currentMode == Mode.LIVE) {
+            if (fleetRunner != null) return fleetRunner.isRunning();
             return liveRunner != null && liveRunner.isRunning();
         }
         return false;
@@ -665,6 +725,9 @@ public class EngineFacade {
     public boolean isPaused() {
         if (currentMode == Mode.SIM && simRunner != null) {
             return simRunner.isPaused();
+        }
+        if (currentMode == Mode.LIVE && fleetRunner != null) {
+            return fleetRunner.isPaused();
         }
         if (currentMode == Mode.LIVE && liveRunner != null) {
             return liveRunner.isPaused();
@@ -764,6 +827,7 @@ public class EngineFacade {
         riskEngine = null;
         simRunner = null;
         liveRunner = null;
+        fleetRunner = null;
         chartEngine = null;
         ictLibEngine = null;
         confluenceService = null;

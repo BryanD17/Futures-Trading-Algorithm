@@ -31,4 +31,10 @@ public interface TssPhaseTracker {
      * @throws IllegalArgumentException when the content makes no sense (the caller discards the file)
      */
     default void restore(Map<String, String> saved) {}
+
+    /** V8: the strategy ended its day ({@code why}); a tracker that shows the day on a dashboard notes it. */
+    default void dayEnded(String why, LocalDate day) {}
+
+    /** V8: an order or a trade is open (or its result is not booked yet), or nothing is. */
+    default void exposed(boolean open) {}
 }

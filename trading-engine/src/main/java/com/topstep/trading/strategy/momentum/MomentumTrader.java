@@ -59,6 +59,8 @@ public final class MomentumTrader {
         void cancelEntry(String why, Instant candleTime);
         /** Close every position. When that fails, the position and its stop are still there and it may be called again. */
         void close(String why);
+        /** V8: a row for the dashboard's gate table and the fleet's strategy tile (one per half-hour decision). */
+        default void telemetry(com.topstep.trading.event.GateDecisionEvent event) { }
     }
 
     public static final String SYMBOL = "MNQ";
@@ -310,8 +312,11 @@ public final class MomentumTrader {
         String action = !change ? (held == 0 ? "stay flat" : "keep")
                 : other != null ? "SKIPPED: " + other
                 : held == 0 ? "enter" : want == 0 ? "close" : "close, then enter the other side";
-        log(String.format(Locale.ROOT, "%s close %.2f | upper %.2f | lower %.2f | vwap %.2f | have %s, want %s -> %s",
-                newYork(d.at()), d.close(), d.upper(), d.lower(), d.vwap(), name(held), name(want), action));
+        String line = String.format(Locale.ROOT, "%s close %.2f | upper %.2f | lower %.2f | vwap %.2f | have %s, want %s -> %s",
+                newYork(d.at()), d.close(), d.upper(), d.lower(), d.vwap(), name(held), name(want), action);
+        log(line);
+        engine.telemetry(new com.topstep.trading.event.GateDecisionEvent(SYMBOL, d.at(), com.topstep.trading.event.EngineTelemetry.sessionOf(d.at()),
+                "MOMENTUM", "MM_DECISION", "MOMENTUM " + line, d.close(), want));
         if (!change || other != null) return false;
         // After a close the entry waits for a later candle, so that the closing order is done first.
         if (want != 0) wish = new Wish(want, held == 0 ? t : t.plusMillis(1), d.at().plus(ENTRY_WINDOW));
