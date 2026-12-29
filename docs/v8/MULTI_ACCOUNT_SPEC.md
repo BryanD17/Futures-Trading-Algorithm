@@ -1,0 +1,207 @@
+# V8: two strategies, two accounts, one engine, one dashboard
+
+Status: specification, fixed Dec 28 2026 before any code. Implementers follow it; deviations go in a "Deviations" section at the end of this file, with the reason.
+
+## 0. The decision: one trader, two accounts
+
+**One Topstep trader login (Bryan), two 50K accounts under it, one engine on his computer, one API key.** Not two traders.
+
+Why, from Topstep's published rules (help.topstep.com, read Dec 28 2026):
+
+- A trader may run several Express Funded Accounts at once (Topstep says up to five), so two accounts under one login is the normal case.
+- "Trading on behalf of others" and "single & multi-user hedging" are both listed as Prohibited Conduct. A second person's account run by Bryan's engine is trading on behalf of others, and opposing positions across the two logins would be multi-user hedging, which Topstep ties to CME Rule 534 ("alone or in concert with any other persons"). Two logins make the hedging problem worse, not better.
+- Hedging is tracked at the trader level and is prohibited across a trader's own accounts too, "even if the overlap is brief or unintentional", for the same or a correlated product (MNQ/NQ, MES/ES). Practice accounts are exempt, which is where this is tested first.
+- The API rules: orders only from the trader's own computer, no Live Funded accounts, one subscription per login. One engine with two account ids fits; two logins would need two subscriptions and two machines.
+
+So the engine gets a **hedge interlock** (section 3) that makes an opposing position between the two accounts impossible from its side, and the dashboard gets the controls to assign strategies to accounts.
+
+## 1. Names
+
+| Term | Meaning |
+|---|---|
+| **MM** (Momentum Mix) | Model 1 as it exists: momentum + ICT/V7, one position at a time, 5 MNQ, $550 per trade. `strategy=MM` is an alias of today's `COMBINED`. |
+| **TSS** (Tri-Session Scalp) | New. Session-open legs on MNQ, fixed target and stop. Section 4. |
+| Account key | Short name in config, `A` and `B`. Each maps to one TopstepX account id. |
+| Fleet | All accounts the engine controls plus any other account visible under the same login (for the interlock only). |
+
+## 2. Accounts and routing
+
+### 2.1 Config (engine.properties)
+
+```
+accounts.keys=A,B
+accounts.A.id=PRAC-V2-...        # TopstepX account name or numeric id, resolved like accountId today
+accounts.A.strategy=MM           # MM | TSS | NONE
+accounts.A.phase=EVAL            # EVAL | FUNDED
+accounts.A.path=STANDARD         # STANDARD | CONSISTENCY (payout path; only informs the tracker + funded day limits)
+accounts.A.enabled=true
+accounts.B.id=PRAC-V2-...
+accounts.B.strategy=TSS
+accounts.B.phase=EVAL
+accounts.B.path=CONSISTENCY
+accounts.B.enabled=true
+```
+
+Backward compatibility: when `accounts.keys` is absent, the engine builds one account `A` from today's `accountId` + `live.strategy` + `account.phase`. `live.strategy=COMBINED` maps to `MM`. Nothing changes for an existing single-account setup.
+
+Validation at boot (stop with a clear error): duplicate ids, unknown strategy, both accounts `NONE`, an id that `TopstepAccountGuard` refuses, two accounts with the same id.
+
+### 2.2 Runtime state, persisted
+
+`~/topstep-trading/accounts.json` holds the live assignment and overrides the properties file:
+
+```json
+{"version":1,"accounts":{"A":{"strategy":"MM","phase":"EVAL","path":"STANDARD","enabled":true,"paused":false},
+                          "B":{"strategy":"TSS","phase":"EVAL","path":"CONSISTENCY","enabled":true,"paused":false}},
+ "updatedAt":"2026-12-29T14:05:00Z","updatedBy":"dashboard"}
+```
+
+Per-account strategy state files: `combined.A.state`, `tss.B.state`, etc. (today's `combined.state` is read as `combined.A.state` once, then renamed).
+
+### 2.3 One connector, N accounts
+
+`TopstepConnector` already takes an `accountId` and puts it on every order. Refactor minimal: a connector per account key sharing one `TopstepSession` (login, token, market-data hub). Market data is subscribed once. Each account has its own `LiveRiskPath` / limits object and its own strategy instance. Account A's thread never calls account B's objects; the only shared mutable thing is the `FleetLedger` (3.1), which is thread-safe.
+
+### 2.4 Changing an assignment
+
+`PATCH /api/accounts/{key}` with any of `strategy`, `phase`, `path`, `enabled`, `paused`.
+
+- `strategy` or `phase` change is accepted only when the account is **flat with no working orders**. Otherwise 409 with the reason, and the dashboard offers "flatten, then switch".
+- A strategy change resets that account's phase profit to $0 and starts a fresh state file (same as today's phase switch).
+- Every change is appended to `~/topstep-trading/account_changes.log` (time, who, before, after) and shown in the dashboard's change log.
+- A change takes effect on the next decision tick, never mid-order.
+
+## 3. Hedge interlock
+
+### 3.1 FleetLedger
+
+One object. Holds, per account id visible under the login: open position (symbol root, side, qty, avg price, since), working entry orders (side, qty, symbol, since), last reconcile time, source (`fill` or `api`).
+
+- Updated synchronously from every fill and order event the engine produces.
+- Reconciled against `POST /api/Position/searchOpen` and `Order/searchOpen` for **every** account under the login every 30 s (configurable `hedge.reconcileSeconds`), including accounts the engine does not trade, because Bryan may trade one by hand.
+- Correlation groups (`hedge.groups`): `MNQ,NQ` and `MES,ES` by default. Opposite sides inside a group are a hedge.
+
+### 3.2 Entry check (fail closed)
+
+Before any entry order (market or limit) on account X, side S, root R:
+
+1. Ledger not reconciled within `2 × reconcileSeconds` → **BLOCK** ("ledger stale").
+2. Any other account holds a position in R's group on the opposite side → **BLOCK** ("would hedge against {account}").
+3. Any other account has a working entry order in R's group on the opposite side → **BLOCK** ("opposing entry working on {account}").
+4. Any other account holds the same side: allowed (not a hedge), but logged as `SAME_SIDE`.
+
+A block is not an error: the strategy skips that signal (TSS: that leg; MM: that half hour), writes `HEDGE_BLOCK` telemetry with both accounts, and the dashboard shows it. Exits are never blocked.
+
+### 3.3 Detected hedge (something slipped through: manual trade, copier, glitch)
+
+If a reconcile ever shows opposing positions in one group across accounts: within the same tick, flatten the **engine-managed** position(s) involved (`hedge.autoFlatten=true`, default), raise a `HEDGE_DETECTED` alert (dashboard banner + log), and pause new entries on every engine account until an operator presses "Acknowledge" in the dashboard. Topstep gives a short window on a first offence; the engine does not rely on it.
+
+### 3.4 Time separation (defence in depth)
+
+Each strategy has an operating window; the interlock also refuses entries outside it. Defaults: MM 10:00–15:30 ET (its own rule), TSS 20:00–20:45, 03:00–03:45 ET. TSS's London-close window (10:45–11:15 ET) is **off by default** when any account runs MM, because it overlaps MM's hours. `tss.windows` can turn it on; the interlock still applies.
+
+## 4. TSS strategy (Tri-Session Scalp)
+
+Rules as tested on Dec 28 (project doc `session_legs_test_2026-12-28.md`), parameterised:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tss.windows` | `ASIA_OPEN,LONDON_OPEN` | of `ASIA_OPEN` (20:00 ET), `LONDON_OPEN` (03:00), `LONDON_CLOSE` (10:45), `NY_AM` (09:30), `NY_PM_CLOSE` (15:30) |
+| `tss.legsPerWindow` | 3 | 15-minute legs from the window start |
+| `tss.direction` | `WINDOW_TREND` | sign(close of the leg's first 5m candle − open of the window's first candle); alternative `TWO_CANDLE` |
+| `tss.contracts` | 20 | MNQ |
+| `tss.targetPoints` | 10.42 | $250 at 12 MNQ; scales with contracts (`tss.targetDollars=250` is the primary key, points derived) |
+| `tss.stopPoints` | 41.67 | `tss.stopDollars=1000` primary |
+| `tss.maxDailyProfit` | 1500 | day ends; same semantics as `momentum.maxDailyProfit` |
+| `tss.stopAfterLosses` | 1 | TSS stops for the day after this many stop-outs (0 = never) |
+| `tss.maxHoldMinutes` | 0 | 0 = hold to target/stop; flat by 16:10 ET at the latest |
+
+Entry: market at the close of the leg's first 5m candle (the engine's 30-second poll is fine), bracket at once (stop and target as one OCO). One position at a time per account. A leg whose entry would be blocked by the interlock or whose account day has ended is skipped, never deferred.
+
+Account limits for a TSS account: the account's own MLL ($2,000, real-time, open P&L included, tracked by `LiveRiskPath`), `tss.maxDailyProfit`, `tss.stopAfterLosses`. A `tss.maxDailyLoss` key exists (default 0 = off) and, when set, ends the day like `combined.eval.maxDailyLoss`. The EVAL/FUNDED phase logic (target $3,000, consistency 55% in eval) is shared with MM through a generalised `PhaseTracker` extracted from `CombinedLimits`.
+
+TSS ships **shadow-capable**: `accounts.B.strategy=TSS` with `tss.mode=SHADOW` logs every would-be trade and its simulated result (same fill rules as the backtest: stop and target in one candle = stop) without sending orders. `tss.mode=LIVE` sends them. Default `SHADOW`.
+
+## 5. Payout tracker
+
+Per account, from booked trading days (Topstep day, 17:00 CT roll, day locks 16:00 CT for payouts):
+
+- **Standard path**: count of days with net P&L ≥ $150 since the last payout (`winningDays/5`), balance, max request = min(50% balance, cap).
+- **Consistency path**: traded days since last payout (`/3`), best day ÷ net profit (must be ≤ 40%), max request = min(50% balance, cap).
+- MLL floor: trails the highest end-of-day balance, locks at $0 once reached, set to $0 after a payout (operator marks "payout taken" in the dashboard; the engine cannot see payouts).
+- All of it is **informational**; the engine's own limits are the ones in sections 2–4. The tracker is gross of commissions, as the rest of the engine, and says so on screen.
+
+## 6. API (api-backend)
+
+| Method, path | Body / result |
+|---|---|
+| `GET /api/accounts` | list of `AccountView` |
+| `GET /api/accounts/{key}` | one `AccountView` |
+| `PATCH /api/accounts/{key}` | `{strategy?, phase?, path?, enabled?, paused?}` → 200 `AccountView`, 409 `{reason}` when not flat |
+| `POST /api/accounts/{key}/flatten` | closes that account's position and cancels its orders |
+| `POST /api/accounts/{key}/payout-taken` | `{amount}` → tracker resets, MLL to $0 |
+| `GET /api/hedge/status` | `HedgeStatus` |
+| `GET /api/hedge/events?limit=` | recent `HedgeEvent`s |
+| `POST /api/hedge/acknowledge` | clears a `HEDGE_DETECTED` pause |
+| `GET /api/changes?limit=` | account change log |
+| WS `/ws/stream` | existing stream gains `accounts`, `hedge` frames every tick |
+
+```ts
+type StrategyKind = 'MM' | 'TSS' | 'NONE';
+interface AccountView {
+  key: string; id: string; displayName: string; strategy: StrategyKind; mode: 'LIVE'|'SHADOW';
+  phase: 'EVAL'|'FUNDED'; path: 'STANDARD'|'CONSISTENCY'; enabled: boolean; paused: boolean;
+  balance: number; phaseProfit: number; todayPnl: number; openPnl: number;
+  mllFloor: number; roomToMll: number; dayLossRoom: number | null; dayWinRoom: number | null;
+  position: { symbol: string; side: 'LONG'|'SHORT'; qty: number; avgPrice: number; since: string } | null;
+  workingOrders: number; status: 'TRADING'|'FLAT'|'DAY_ENDED_WIN'|'DAY_ENDED_LOSS'|'PHASE_DONE'|'BLOWN'|'PAUSED'|'DISABLED';
+  payout: { winningDays: number; tradedDays: number; bestDay: number; netSinceReset: number; consistencyPct: number | null; eligible: boolean; maxRequest: number };
+  lastDecision: { at: string; text: string } | null;
+}
+interface HedgeStatus { ledgerAgeSeconds: number; stale: boolean; detected: boolean; pausedForHedge: boolean;
+  positions: { accountId: string; managed: boolean; root: string; side: 'LONG'|'SHORT'; qty: number }[];
+  blocksToday: number; lastEvent: HedgeEvent | null; }
+interface HedgeEvent { at: string; kind: 'HEDGE_BLOCK'|'HEDGE_DETECTED'|'SAME_SIDE'|'STALE'|'AUTO_FLATTEN'|'ACK';
+  account: string; otherAccount: string | null; root: string; side: string; text: string; }
+```
+
+All control endpoints keep today's 403 when `live.enabled=false` and 409 when the engine refuses.
+
+## 7. Dashboard
+
+New top-level view **Accounts** (default landing when `accounts.keys` has more than one key). Design artifact: "LucidICT Fleet Dashboard" (Claude Design, Dec 28). Screens:
+
+1. **Fleet header**: global kill switch, engine mode, hedge interlock light (green = reconciled < 60 s and no block in the last hour; amber = blocks today; red = hedge detected / paused), last reconcile age.
+2. **Account cards** (one per account): strategy badge (MM / TSS / NONE) with LIVE/SHADOW tag, phase and path chips, balance and phase progress bar to $3,000, MLL floor with room, today's P&L with room to the day's win and loss limits, open position (side, qty, entry, open P&L, since), status, last decision line, per-account Pause / Flatten / Kill.
+3. **Assign strategy** dialog: pick strategy, phase, path; shows "account must be flat" state and the interlock consequence ("both accounts will trade MNQ; TSS London close stays off"). Two-step confirm. Writes the change log.
+4. **Hedge interlock panel**: ledger table (every account under the login, managed or not), blocks and events timeline, Acknowledge button when red, settings read-out (groups, reconcile seconds, auto-flatten).
+5. **Payout tracker** per account: path-specific checklist (5 × $150 days, or 3 days + 40%), progress, max request, "Payout taken" button with amount.
+6. **Strategy tiles**: MM and TSS each with today's decisions, trades, shadow results (TSS), and the operating-window clock (which window is live now, ET and CT).
+7. **Change log**: who changed what, when.
+
+Design rules: dark trading-desk theme consistent with the existing dashboard (`Overview.css` tokens), AA contrast, keyboard operable dialogs, every destructive control two-step, every number shows gross/net and the time it was computed, mobile layout stacks cards (Bryan checks it from his phone).
+
+## 8. Safety invariants (tests must cover)
+
+1. Two accounts can never hold opposite MNQ/NQ (or MES/ES) positions through the engine: unit test with a scripted ledger; integration test with the mock connector running MM and TSS together over the parity week.
+2. A stale ledger blocks entries and never blocks exits.
+3. A strategy change on a non-flat account is refused.
+4. Single-account config still boots and behaves byte-for-byte as before (golden `parity/java_signals.csv` unchanged; CI checks the hash).
+5. TSS in SHADOW sends no order (mock connector asserts zero `placeOrder` calls).
+6. `TopstepAccountGuard` runs for every account id; one refused id stops the boot.
+7. The practice-only default stays. Nothing in V8 changes `topstep.allowedAccounts`.
+
+## 9. Delivery
+
+Branches off `Main`, PRs with CI green, merged in this order:
+
+1. `feat/v8-01-fleet-core`: AccountRegistry, FleetLedger, HedgeInterlock, PhaseTracker extraction, per-account state files, API endpoints with mock data where the runner is not wired yet, docs.
+2. `feat/v8-02-tss`: TSS strategy, config keys, shadow mode, tests, `docs/v8/TSS.md`.
+3. `feat/v8-03-dashboard`: the Accounts view and panels against the API contract above (mocked server for dev), tests.
+4. `feat/v8-04-wire`: LiveEngineRunner runs N accounts, routing, telemetry, START_HERE and TOPSTEP_SETUP updates, end-to-end mock test.
+
+Owner steps after merge are listed in `docs/v8/START_HERE_V8.md` (written in PR 4): credentials file gains the second account id, `accounts.*` keys, run on two practice accounts first, TSS in SHADOW for at least 10 trading days, then `tss.mode=LIVE`, then Combine accounts only when Bryan switches `topstep.allowedAccounts=SIMULATED` himself.
+
+## Deviations
+
+(none yet)
