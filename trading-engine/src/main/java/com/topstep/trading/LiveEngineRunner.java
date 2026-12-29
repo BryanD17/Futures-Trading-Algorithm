@@ -401,6 +401,7 @@ public class LiveEngineRunner {
             @Override
             public void onPositionOpened(String symbol, OrderSide side, double entryPrice, int quantity) {
                 System.out.println("[LIVE] Position opened: " + symbol + " " + side + " x" + quantity + " @ " + entryPrice);
+                if (fleetAccount != null) syncFleetLedger();   // V8
                 // If exchange callbacks are delayed or unavailable (e.g., order search 4xx), create
                 // a protective bracket immediately using the strategy's recorded stop/target levels
                 // so the position is never left naked.
@@ -1422,12 +1423,15 @@ public class LiveEngineRunner {
      * What this account holds and what entry rests, into the fleet ledger at once (between the API reconciles). Called
      * after every entry, fill, close and candle; cheap, and idempotent.
      */
-    void syncFleetLedger() {
+    synchronized void syncFleetLedger() {
         if (fleetAccount == null) return;
         try {
             com.topstep.trading.fleet.FleetLedger ledger = fleet.ledger();
             String id = fleetAccount.id();
             Instant now = clock.instant();
+            // What the ledger shows for this account now (its own fills or the last API read): the runner is the authority
+            // for its account between two API reads, so a position it closed leaves the ledger at once.
+            com.topstep.trading.fleet.FleetLedger.AccountSnapshot shown = ledger.snapshot(id);
             java.util.Set<String> openRoots = new java.util.HashSet<>();
             for (Position p : accountState.getPositions().values()) {
                 if (p.isFlat()) continue;
@@ -1435,7 +1439,9 @@ public class LiveEngineRunner {
                 openRoots.add(root);
                 ledger.position(id, root, com.topstep.trading.fleet.Side.ofLong(p.isLong()), Math.abs(p.getQuantity()), p.getAvgEntryPrice(), now);
             }
-            for (String root : ledgerRoots) if (!openRoots.contains(root)) ledger.flat(id, root, now);
+            java.util.Set<String> toClear = new java.util.HashSet<>(ledgerRoots);
+            if (shown != null) for (var lp : shown.positions()) toClear.add(lp.root());
+            for (String root : toClear) if (!openRoots.contains(root)) ledger.flat(id, root, now);
             ledgerRoots.clear();
             ledgerRoots.addAll(openRoots);
 
@@ -1452,7 +1458,9 @@ public class LiveEngineRunner {
                 working.add(oid);
                 ledger.workingEntry(id, oid, e.getKey(), com.topstep.trading.fleet.Side.of(e.getValue().getSide()), e.getValue().getQuantity(), now);
             }
-            for (String oid : ledgerEntries) if (!working.contains(oid)) ledger.entryDone(id, oid, now);
+            java.util.Set<String> gone = new java.util.HashSet<>(ledgerEntries);
+            if (shown != null) for (var lo : shown.workingEntries()) gone.add(lo.orderId());
+            for (String oid : gone) if (!working.contains(oid)) ledger.entryDone(id, oid, now);
             ledgerEntries.clear();
             ledgerEntries.addAll(working);
         } catch (RuntimeException e) {
@@ -1648,6 +1656,7 @@ public class LiveEngineRunner {
                                     multiEngine.getRiskManager().recordPositionOpened(signal.getSymbol(),
                                             signal.getSide() == OrderSide.BUY, price);
                                 }
+                                if (fleetAccount != null) syncFleetLedger();   // V8: the fill reaches the fleet ledger at once
                             },
                             (signal, b) -> {
                                 if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
@@ -2392,6 +2401,7 @@ public class LiveEngineRunner {
 
         // === Lifecycle (AGENT-05.10: shared with the tape harness) ===
         livePath.onPositionClosed(pnl);
+        if (fleetAccount != null) syncFleetLedger();   // V8
     }
 
     /**

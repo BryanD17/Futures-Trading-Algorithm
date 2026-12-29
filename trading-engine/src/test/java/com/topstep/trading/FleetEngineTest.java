@@ -388,12 +388,11 @@ class FleetEngineTest {
     void opposingEntriesAreBlockedBothWays() throws Exception {
         set("tss.mode", "LIVE");
         set("hedge.window.MM", "00:00-23:59");
-        startLive(ASIA.minusSeconds(600));
+        startLive(ASIA.minusSeconds(900));
         assertThat(runnerOf("B").fleetMode()).isEqualTo("LIVE");
-        // A holds a long (a hand trade: the broker shows it, the ledger learns it from the reconcile)
-        a.position = 5;
-        a.average = P;
-        for (int m = -10; m < 0; m++) candle(ASIA.plusSeconds(60L * m), P);
+        // A holds a long of its own (a V7 entry filled at the fake broker, with its stop)
+        openLongOnA(ASIA.minusSeconds(840));
+        for (int m = -13; m < 0; m++) candle(ASIA.plusSeconds(60L * m), P);
         // Asia leg 1: the signal candle closes below the window's open, B wants SHORT
         for (int m = 0; m < 4; m++) candle(ASIA.plusSeconds(60L * m), P);
         candle(ASIA.plusSeconds(60L * 4), P, P, P - 10, P - 10);
@@ -402,9 +401,10 @@ class FleetEngineTest {
         assertThat(b.ops).as("no order on B").isEmpty();
         assertThat(kinds()).contains(HedgeEvent.Kind.HEDGE_BLOCK).doesNotContain(HedgeEvent.Kind.HEDGE_DETECTED);
 
-        // A is flat again; leg 2 closes above the window's open, B goes LONG for real
-        a.position = 0;
-        a.average = 0;
+        // A is flat again (the dashboard's Flatten); leg 2 closes above the window's open, B goes LONG for real
+        fleet.flatten("A", "test");
+        settle();
+        assertThat(a.position).isZero();
         for (int m = 5; m < 19; m++) candle(ASIA.plusSeconds(60L * m), P + 5);
         candle(ASIA.plusSeconds(60L * 19), P + 5, P + 15, P + 5, P + 15);
         assertThat(b.placed()).as("%s", b.ops).isEqualTo(1);
