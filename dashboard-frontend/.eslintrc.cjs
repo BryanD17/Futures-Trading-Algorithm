@@ -38,7 +38,11 @@ module.exports = {
     },
     {
       files: ['**/*.test.{ts,tsx}'],
-      rules: { 'react-refresh/only-export-components': 'off' },
+      rules: {
+        'react-refresh/only-export-components': 'off',
+        // vi.mock(importOriginal<typeof import('...')>) needs the import() type form.
+        '@typescript-eslint/consistent-type-imports': ['error', { disallowTypeAnnotations: false }],
+      },
     },
   ],
 }
