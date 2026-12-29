@@ -217,4 +217,32 @@ Owner steps after merge are listed in `docs/v8/START_HERE_V8.md` (written in PR 
 
 ## Deviations
 
-(none yet)
+### PR 1, `feat/v8-01-fleet-core`, Dec 28 2026 ([FLEET_CORE.md](FLEET_CORE.md))
+
+1. **`combined.state` is not renamed by the single-account runner yet.** `PhaseTracker.migrateLegacy` does the one-time
+   rename to `combined.A.state`, but `LiveEngineRunner` keeps writing `combined.state` until PR 4 runs N accounts.
+   Reason: invariant 4 (the single-account engine behaves byte-for-byte as before; `LiveCombinedTest` and
+   `TopstepEndToEndTest` pin the file name) and the rule that PR 1 keeps runner edits minimal.
+2. **The fleet-wide reconcile loop is built but not started in PR 1.** `Fleet.startReconcile(connector::fetchFleetSnapshots)`
+   and `TopstepConnector.fetchFleetSnapshots()` exist; PR 4 starts the loop with the N-account connector layer. Until
+   then only the engine's own account view reaches the ledger and the interlock reports `stale`. No strategy calls the
+   gate in PR 1, so nothing is blocked that was not blocked before.
+3. **`accounts.json` has an `access` object** (`{"access":{"allowedAccounts":"SIMULATED"}}`) for the 2.5 override; section
+   2.2 showed the file before 2.5 existed.
+4. **Additive fields.** `AccountView` gains `computedAt`, `gross: true` and more under `payout` (`daysNeeded`, `path`,
+   `mllLocked`, `lastPayoutAt`, `note`); `HedgeStatus` gains `settings` and each position row an `account` (the key, or
+   the API name for an account the engine does not run); `/api/fleet/access` gains `effectiveNow`. Nothing of the
+   contract is renamed or removed.
+5. **WebSocket frames are separate messages**: after every `account_update` the stream sends `{"type":"accounts",...}`
+   and `{"type":"hedge",...}` (section 6 says "frames", not where).
+6. **An entry outside the strategy's operating window (3.4) is a `HEDGE_BLOCK` event** with the text "outside the MM
+   operating window ..."; no new event kind was added to the contract.
+7. **Payout "max request" uses the profit above the starting balance**, not the raw balance: for an Express Funded
+   account (starts at $0) the two are the same; for a 50K practice or Combine "50% of the balance" would be $25,000,
+   which is not what Topstep pays. Keys `payout.winningDayDollars`, `payout.requestCap` (5000), `payout.maxLossLimit`
+   (2000) were added; section 5 named no keys.
+8. **The end-of-phase message names the account's own phase key** (`set accounts.B.phase=FUNDED`) for registry
+   accounts; the single-account path keeps `set account.phase=FUNDED`.
+9. **Widening the access policy at runtime** is recorded in `accounts.json` and applied at the next start by
+   `AccountAccess`: the `SIMULATED` override counts only when it was in the file when the registry loaded; a `PRACTICE`
+   override counts at once. The properties file alone still works exactly as before V8.
