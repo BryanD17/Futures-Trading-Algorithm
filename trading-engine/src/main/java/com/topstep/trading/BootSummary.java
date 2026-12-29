@@ -20,15 +20,17 @@ final class BootSummary {
     static String of(String account, String strategy, EntryPlanner.Settings entry, List<String> advisorStatus, boolean followerRunning) {
         List<String> l = new ArrayList<>();
         boolean combined = strategy.startsWith(LiveStrategy.COMBINED.name());
-        boolean momentum = !combined && !strategy.equals(LiveStrategy.V7.name());
+        boolean tss = strategy.startsWith(LiveStrategy.TSS.name());   // V8
+        boolean momentum = !combined && !tss && !strategy.equals(LiveStrategy.V7.name());
         l.add("account    " + account);
         l.add("strategy   " + strategy);
         if (momentum) l.add("           V7 only logs (SHADOW): of what follows only the news pause touches momentum");
+        if (tss) l.add("           V7 only logs (SHADOW): of what follows only the news pause touches TSS; TSS in mode SHADOW sends nothing at all");
         if (combined) l.add("           of what follows only the news pause touches the trades");
-        l.add("entry      " + (!combined && entry.ladder()
+        l.add("entry      " + (!combined && !tss && entry.ladder()
                 ? "ladder " + Arrays.stream(entry.weights()).mapToObj(String::valueOf).collect(Collectors.joining("-"))
                         + ", at most " + entry.maxContracts() + " contracts, unfilled limits cancelled after " + entry.ttlMinutes() + " min"
-                : combined ? "one limit order (no ladder)" : "one limit order (ladder OFF)"));
+                : combined || tss ? "one limit order (no ladder)" : "one limit order (ladder OFF)"));
         l.addAll(advisorStatus);
         if (advisorStatus.stream().noneMatch(s -> s.startsWith("model"))) {
             l.add("model      " + (AdvisorChain.configuredMode("model") == SignalAdvisor.Mode.OFF ? "OFF" : "MISSING: not part of this build"));

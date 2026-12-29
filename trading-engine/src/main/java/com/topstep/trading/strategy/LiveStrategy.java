@@ -4,9 +4,12 @@ import com.topstep.trading.config.EngineConfig;
 
 import java.util.Arrays;
 
-/** Which strategy may send orders in LIVE ({@code live.strategy}). V7 and MOMENTUM also mark the origin of a signal; COMBINED means both. */
+/**
+ * Which strategy may send orders in LIVE ({@code live.strategy}). V7, MOMENTUM and TSS also mark the origin of a signal;
+ * COMBINED means V7 and MOMENTUM together. TSS (V8, docs/v8/TSS.md) ships in SHADOW mode by default: see {@code tss.mode}.
+ */
 public enum LiveStrategy {
-    V7, MOMENTUM, COMBINED;
+    V7, MOMENTUM, COMBINED, TSS;
 
     public static final String KEY = "live.strategy";
 

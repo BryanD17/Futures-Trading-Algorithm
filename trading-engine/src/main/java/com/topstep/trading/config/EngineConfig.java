@@ -247,7 +247,19 @@ public final class EngineConfig {
         k.add(secret("topstep.accountId", "TopstepX account id"));
         // V7 (docs/v7/SPEC.md): every feature is OFF by default
         k.add(key("live.enabled", Type.BOOL, "false", "V7: allow LIVE mode (Topstep API, from the owner's own computer)"));
-        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM | COMBINED: what may send LIVE orders; COMBINED = both on MNQ, one position at a time (docs/v7/MODEL1.md); any other value stops the start (docs/v7/MOMENTUM.md)"));
+        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM | COMBINED | TSS: what may send LIVE orders; COMBINED = V7 and MOMENTUM on MNQ, one position at a time (docs/v7/MODEL1.md); TSS = V8 session scalp, SHADOW by default (docs/v8/TSS.md); any other value stops the start (docs/v7/MOMENTUM.md)"));
+        // V8 (docs/v8/TSS.md): Tri-Session Scalp; every tss.* value is checked at boot, an unreadable one stops the start
+        k.add(key("tss.windows", Type.CSV, "ASIA_OPEN,LONDON_OPEN", "TSS: of ASIA_OPEN (20:00 ET) | LONDON_OPEN (03:00) | LONDON_CLOSE (10:45) | NY_AM (09:30) | NY_PM_CLOSE (15:30); LONDON_CLOSE overlaps MM's hours"));
+        k.add(key("tss.legsPerWindow", Type.INT, "3", "TSS: 15-minute legs from the window start (1-6); leg k starts at window + 15k minutes"));
+        k.add(key("tss.direction", Type.ENUM, "WINDOW_TREND", "TSS: WINDOW_TREND = sign(close of the leg's first 5m candle - open of the window's first candle) | TWO_CANDLE = the leg's first two 5m candles close the same way"));
+        k.add(key("tss.contracts", Type.INT, "20", "TSS: MNQ contracts a trade (1-50); the target and stop distances follow from the dollars at $2 a point"));
+        k.add(key("tss.targetDollars", Type.DOUBLE, "500", "TSS: $ a trade makes at the target, before fees; points = this / (contracts x $2), rounded to the tick"));
+        k.add(key("tss.stopDollars", Type.DOUBLE, "1667", "TSS: $ a trade loses at the stop, before fees; points = this / (contracts x $2), rounded to the tick; LIVE must fit the account's daily loss limit"));
+        k.add(key("tss.maxDailyProfit", Type.DOUBLE, "1500", "TSS: $ (before fees, open trade included) at which the day ends; checked on every 1m candle; 0 = off"));
+        k.add(key("tss.stopAfterLosses", Type.INT, "1", "TSS: losing trades after which the day ends; 0 = never"));
+        k.add(key("tss.maxHoldMinutes", Type.INT, "0", "TSS: close a trade held this long at the market; 0 = hold to target or stop; flat by 16:10 ET at the latest either way"));
+        k.add(key("tss.maxDailyLoss", Type.DOUBLE, "0", "TSS: $ lost (before fees, open trade included) at which the day ends; 0 = off; the account's own daily and maximum loss limits apply regardless"));
+        k.add(key("tss.mode", Type.ENUM, "SHADOW", "TSS: SHADOW (default) = every would-be trade is simulated on the live candles and booked, no order is sent | LIVE = orders go to the broker"));
         k.add(key("momentum.profitLock", Type.BOOL, "false", "MOMENTUM: once the day was up 2R, end it when half of its best result is given back; the floor moves at 30m closes only"));
         k.add(key("momentum.maxDailyProfit", Type.DOUBLE, "0", "MOMENTUM: $ (before fees, open trade included) at which the day ends; checked on every 1m candle; 0 = off"));
         k.add(key("account.phase", Type.ENUM, "EVAL", "COMBINED: EVAL | FUNDED, which daily limits apply; changing it starts a new phase at $0; any other value stops the start"));
