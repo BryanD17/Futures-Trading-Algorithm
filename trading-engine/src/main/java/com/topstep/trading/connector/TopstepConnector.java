@@ -77,6 +77,64 @@ public class TopstepConnector implements BracketBroker {
     // State
     private volatile boolean connected = false;
     private volatile String authToken;  // Made volatile for thread safety
+
+    // ── V8 (docs/v8/MULTI_ACCOUNT_SPEC.md 2.3): one login, N accounts ──
+    /**
+     * The connector that owns the login, the token refresh and the market-data polling when this one was made by
+     * {@link #forAccount}; null when this connector owns its session. A child places and tracks its own orders on its
+     * own account id and reads market data through the session's fan-out, so one login serves every account.
+     */
+    private final TopstepConnector session;
+    /** Session owner only: every subscriber of a symbol (its own runner and the children), and the candles delivered so far. */
+    private final Map<String, FanOut> fanouts = new ConcurrentHashMap<>();
+    /** Session owner only: balance by account id and by name, from the last {@code /Account/search} (fleet read-outs). */
+    private final Map<String, Double> lastBalances = new ConcurrentHashMap<>();
+    /** Candles kept per symbol for a subscriber that arrives after the backfill (about 40 days of 1-minute bars). */
+    static final int REPLAY_CAPACITY = 60_000;
+    /** Session child only: the listeners it registered with the session, by symbol (removed again at disconnect). */
+    private final Map<String, java.util.List<MarketDataListener>> childListeners = new ConcurrentHashMap<>();
+
+    /**
+     * Delivers every candle of one symbol to every subscriber, and replays what was delivered so far to a subscriber that
+     * comes later, so a second account's engine warms up exactly like the first. One subscriber that throws does not
+     * stop the others (its bar is counted as poison for it alone).
+     */
+    private final class FanOut implements MarketDataListener {
+        private final String symbol;
+        private final java.util.List<MarketDataListener> targets = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final java.util.ArrayDeque<Candle> delivered = new java.util.ArrayDeque<>();
+
+        FanOut(String symbol) { this.symbol = symbol; }
+
+        @Override public synchronized void onCandle(Candle c) {
+            if (delivered.size() >= REPLAY_CAPACITY) delivered.pollFirst();
+            delivered.addLast(c);
+            for (MarketDataListener l : targets) {
+                try {
+                    l.onCandle(c);
+                } catch (RuntimeException e) {
+                    poisonBarsSkipped.incrementAndGet();
+                    logger.error("[FanOut] {} listener threw on bar {}: {}", symbol, c.getTimestamp(), e.getMessage());
+                }
+            }
+        }
+
+        @Override public void onError(String s, Exception e) {
+            for (MarketDataListener l : targets) l.onError(s, e);
+        }
+
+        /** Replays what was delivered so far, then the subscriber hears every new candle. */
+        synchronized void addLate(MarketDataListener l) {
+            if (targets.contains(l)) return;
+            for (Candle c : delivered) l.onCandle(c);
+            targets.add(l);
+        }
+
+        synchronized boolean remove(MarketDataListener l) {
+            targets.remove(l);
+            return targets.isEmpty();
+        }
+    }
     // Numeric account ID resolved via strict match against the configured
     // accountId. Cached after first resolution — it never changes for the
     // lifetime of the connector, and order paths must not re-run discovery.
@@ -205,6 +263,7 @@ public class TopstepConnector implements BracketBroker {
         this.apiKey = apiKey;
         this.accountId = accountId;
         this.useLiveData = useLiveData;
+        this.session = null;
 
         this.httpClient = new OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -216,6 +275,40 @@ public class TopstepConnector implements BracketBroker {
 
         logger.info("TopstepConnector initialized for account: {} (live data: {})", accountId, useLiveData);
     }
+
+    /** V8: a connector for another account of the same login; see {@link #forAccount}. */
+    private TopstepConnector(TopstepConnector session, String accountId) {
+        this.apiUrl = session.apiUrl;
+        this.username = session.username;
+        this.apiKey = session.apiKey;
+        this.accountId = accountId;
+        this.useLiveData = session.useLiveData;
+        this.session = session;
+        this.httpClient = session.httpClient;
+        this.objectMapper = session.objectMapper;
+        logger.info("TopstepConnector for account {} shares the session of account {}", accountId, session.accountId);
+    }
+
+    /**
+     * V8 (spec 2.3): a connector that places, tracks and cancels orders on {@code accountId} through THIS connector's
+     * login: one token (refreshed here), one market-data poll per symbol (fanned out), one order-flow stream. The child
+     * resolves and guards its own account at {@link #connect()} and polls its own fills. Nothing is sent by making it.
+     */
+    public TopstepConnector forAccount(String accountId) {
+        return new TopstepConnector(root(), accountId);
+    }
+
+    /** True when this connector was made by {@link #forAccount}. */
+    public boolean isSessionChild() { return session != null; }
+
+    /** The connector that owns the login: this one, or the session of a child. */
+    private TopstepConnector root() { return session == null ? this : session.root(); }
+
+    /** The login token, wherever the session lives. */
+    private String token() { return session == null ? authToken : session.token(); }
+
+    /** The configured account name or id this connector trades. */
+    public String accountId() { return accountId; }
 
     /**
      * Default constructor (requires environment variables).
@@ -230,6 +323,16 @@ public class TopstepConnector implements BracketBroker {
 
     @Override
     public void connect() throws Exception {
+        if (session != null) {
+            // V8: the session logged in already (or does so now); this account only has to be resolved and guarded.
+            logger.info("Connecting account {} on the shared session...", accountId);
+            if (token() == null) session.authenticate();
+            resolveAccountNode();
+            connected = true;
+            startOrderStatusPolling();
+            logger.info("Account {} connected on the shared session", accountId);
+            return;
+        }
         logger.info("Connecting to Topstep...");
 
         // Step 1: Authenticate
@@ -289,7 +392,7 @@ public class TopstepConnector implements BracketBroker {
 
             Request request = new Request.Builder()
                 .url(searchUrl)
-                .header("Authorization", "Bearer " + authToken)
+                .header("Authorization", "Bearer " + token())
                 .header("Content-Type", "application/json")
                 .post(jsonBody(requestBody))
                 .build();
@@ -479,6 +582,10 @@ public class TopstepConnector implements BracketBroker {
      * Authenticate with TopstepX API using API key.
      */
     private void authenticate() throws Exception {
+        if (session != null) {   // V8: the session owns the login
+            session.authenticate();
+            return;
+        }
         logger.info("Authenticating with TopstepX...");
 
         String authUrl = apiUrl + "/Auth/loginKey";
@@ -537,6 +644,7 @@ public class TopstepConnector implements BracketBroker {
      * only. It reads the contract ids bound for market data and never binds one itself, so it cannot influence orders.
      */
     public AutoCloseable startOrderFlow(java.util.Collection<String> symbols) {
+        if (session != null) return () -> { };   // V8: one stream per login, and the session has it
         Map<String, java.util.concurrent.Callable<String>> contracts = new HashMap<>();
         for (String s : symbols) contracts.put(s, () -> symbolToContractId.get(s));
         return com.topstep.trading.orderflow.MarketHubStream.startIfEnabled(marketHubUrl(apiUrl), () -> authToken, () -> {
@@ -762,7 +870,7 @@ public class TopstepConnector implements BracketBroker {
                     ));
                     Request request = new Request.Builder()
                         .url(apiUrl + "/Contract/search")
-                        .header("Authorization", "Bearer " + authToken)
+                        .header("Authorization", "Bearer " + token())
                         .post(jsonBody(searchBody))
                         .build();
                     try (Response response = httpClient.newCall(request).execute()) {
@@ -930,7 +1038,7 @@ public class TopstepConnector implements BracketBroker {
 
             Request request = new Request.Builder()
                 .url(searchUrl)
-                .header("Authorization", "Bearer " + authToken)
+                .header("Authorization", "Bearer " + token())
                 .post(jsonBody(searchBody))
                 .build();
 
@@ -1450,7 +1558,7 @@ public class TopstepConnector implements BracketBroker {
 
             Request request = new Request.Builder()
                 .url(barsUrl)
-                .header("Authorization", "Bearer " + authToken)
+                .header("Authorization", "Bearer " + token())
                 .post(jsonBody(requestBody))
                 .build();
 
@@ -1701,9 +1809,28 @@ public class TopstepConnector implements BracketBroker {
 
     @Override
     public void disconnect() {
+        if (session != null) {   // V8: this account leaves; the session, its login and its polls stay for the others
+            logger.info("Disconnecting account {} from the shared session...", accountId);
+            connected = false;
+            for (String symbol : new java.util.ArrayList<>(childListeners.keySet())) unsubscribeMarketData(symbol);
+            marketDataPoller.shutdown();
+            heartbeatScheduler.shutdown();
+            orderStatusPoller.shutdown();
+            try {
+                orderStatusPoller.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            orderListeners.clear();
+            symbolToContractId.clear();
+            pendingOrders.clear();
+            logger.info("Account {} disconnected from the shared session", accountId);
+            return;
+        }
         logger.info("Disconnecting from Topstep...");
 
         connected = false;
+        fanouts.clear();
 
         // Shutdown schedulers
         marketDataPoller.shutdown();
@@ -1735,9 +1862,28 @@ public class TopstepConnector implements BracketBroker {
 
     @Override
     public void subscribeMarketData(String symbol, MarketDataListener listener) {
+        if (session != null) {   // V8: one poll per symbol per login; the session fans it out
+            childListeners.computeIfAbsent(symbol, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(listener);
+            session.subscribeMarketData(symbol, listener);
+            subscriptionStatus.put(symbol, session.isSubscriptionActive(symbol));
+            String contractId = session.symbolToContractId.get(symbol);
+            if (contractId != null) symbolToContractId.put(symbol, contractId);
+            return;
+        }
         logger.info("Subscribing to market data for: {}", symbol);
 
-        marketDataListeners.put(symbol, listener);
+        // V8: the first subscriber of a symbol starts the poll (after the synchronous backfill, as before); a later one
+        // (another account's engine) gets everything delivered so far replayed, then hears the live candles.
+        FanOut existing = fanouts.get(symbol);
+        if (existing != null && marketDataListeners.get(symbol) == existing) {
+            existing.addLate(listener);
+            logger.info("Subscribed a second listener to {} (shared poll, {} candles replayed)", symbol, existing.delivered.size());
+            return;
+        }
+        FanOut fan = new FanOut(symbol);
+        fan.targets.add(listener);
+        fanouts.put(symbol, fan);
+        marketDataListeners.put(symbol, fan);
 
         // Search for contract ID and start polling
         try {
@@ -1749,10 +1895,19 @@ public class TopstepConnector implements BracketBroker {
         } catch (Exception e) {
             logger.error("Failed to subscribe to market data for {}: {}", symbol, e.getMessage());
             subscriptionStatus.put(symbol, false);
+            fanouts.remove(symbol);
+            marketDataListeners.remove(symbol);
             listener.onError(symbol, e);
             // CRITICAL: Throw exception so caller knows subscription failed
             throw new RuntimeException("Subscription failed for " + symbol + ": " + e.getMessage(), e);
         }
+    }
+
+    /** V8: a child's listener leaves the session's fan-out; the poll stops when nobody listens any more. */
+    private void unsubscribeShared(String symbol, MarketDataListener listener) {
+        FanOut fan = fanouts.get(symbol);
+        if (fan == null) return;
+        if (fan.remove(listener)) unsubscribeMarketData(symbol);
     }
 
     /**
@@ -1764,7 +1919,17 @@ public class TopstepConnector implements BracketBroker {
 
     @Override
     public void unsubscribeMarketData(String symbol) {
+        if (session != null) {   // V8: only this account's listeners leave; the session keeps polling for the others
+            for (MarketDataListener l : new java.util.ArrayList<>(childListeners.getOrDefault(symbol, java.util.List.of()))) {
+                session.unsubscribeShared(symbol, l);
+            }
+            childListeners.remove(symbol);
+            symbolToContractId.remove(symbol);
+            subscriptionStatus.remove(symbol);
+            return;
+        }
         logger.info("Unsubscribing from market data for: {}", symbol);
+        fanouts.remove(symbol);
 
         // Cancel the scheduled poller task for this symbol
         java.util.concurrent.ScheduledFuture<?> future = symbolPollers.remove(symbol);
@@ -1829,7 +1994,7 @@ public class TopstepConnector implements BracketBroker {
 
         Request request = new Request.Builder()
             .url(orderUrl)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(orderBody))
             .build();
 
@@ -1954,7 +2119,7 @@ public class TopstepConnector implements BracketBroker {
         String orderUrl = apiUrl + "/Order/place";
         Request request = new Request.Builder()
             .url(orderUrl)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(orderBody))
             .build();
 
@@ -2041,7 +2206,7 @@ public class TopstepConnector implements BracketBroker {
         String orderUrl = apiUrl + "/Order/place";
         Request request = new Request.Builder()
             .url(orderUrl)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(orderBody))
             .build();
 
@@ -2115,7 +2280,7 @@ public class TopstepConnector implements BracketBroker {
 
         Request request = new Request.Builder()
             .url(accountUrl)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(requestBody))
             .build();
 
@@ -2198,7 +2363,7 @@ public class TopstepConnector implements BracketBroker {
 
         Request request = new Request.Builder()
             .url(cancelUrl)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(cancelBody))
             .build();
 
@@ -2345,10 +2510,21 @@ public class TopstepConnector implements BracketBroker {
         java.util.List<AccountSummary> out = new java.util.ArrayList<>();
         for (JsonNode a : accounts) {
             if (!a.hasNonNull("id")) continue;
-            out.add(new AccountSummary(a.get("id").asText(), a.path("name").asText(""), a.path("canTrade").asBoolean(false),
-                a.path("simulated").asBoolean(false), a.path("balance").asDouble(Double.NaN)));
+            AccountSummary s = new AccountSummary(a.get("id").asText(), a.path("name").asText(""), a.path("canTrade").asBoolean(false),
+                a.path("simulated").asBoolean(false), a.path("balance").asDouble(Double.NaN));
+            out.add(s);
+            if (!Double.isNaN(s.balance())) {   // V8: the fleet read-outs of an account no engine runs (NONE)
+                root().lastBalances.put(s.id(), s.balance());
+                if (!s.name().isEmpty()) root().lastBalances.put(s.name(), s.balance());
+            }
         }
         return out;
+    }
+
+    /** V8: the balance of any account under the login as of the last {@link #searchAccounts()}, NaN when unknown. */
+    public double lastKnownBalance(String accountIdOrName) {
+        Double b = accountIdOrName == null ? null : root().lastBalances.get(accountIdOrName);
+        return b == null ? Double.NaN : b;
     }
 
     /** Open positions of every account under the login, by numeric account id (POST /Position/searchOpen per account). */
@@ -2419,7 +2595,7 @@ public class TopstepConnector implements BracketBroker {
      * throws, and the start stops. Resolves nothing and sends nothing.
      */
     public void verifyAccounts(Map<String, com.topstep.trading.fleet.AccountClass> idToClass) throws Exception {
-        if (authToken == null) authenticate();
+        if (token() == null) authenticate();
         verifyAll(fetchActiveAccounts(), idToClass);
     }
 
@@ -2454,7 +2630,7 @@ public class TopstepConnector implements BracketBroker {
     private JsonNode fetchActiveAccounts() throws Exception {
         Request request = new Request.Builder()
             .url(apiUrl + "/Account/search")
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(objectMapper.writeValueAsString(Map.of("onlyActiveAccounts", true))))
             .build();
         try (Response response = httpClient.newCall(request).execute()) {
@@ -2473,7 +2649,7 @@ public class TopstepConnector implements BracketBroker {
         String body = objectMapper.writeValueAsString(Map.of("accountId", Integer.parseInt(numericAccountId)));
         Request request = new Request.Builder()
             .url(apiUrl + path)
-            .header("Authorization", "Bearer " + authToken)
+            .header("Authorization", "Bearer " + token())
             .post(jsonBody(body))
             .build();
         try (Response response = httpClient.newCall(request).execute()) {
