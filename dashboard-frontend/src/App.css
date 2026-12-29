@@ -76,6 +76,15 @@
   background: #1a1f2e;
   padding: 1rem 2rem;
   border-bottom: 1px solid #2d3748;
+  /* V8: phones scroll the tab strip instead of widening the page. */
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.tabs button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .tabs button {
@@ -104,4 +113,28 @@
   flex: 1;
   padding: 2rem;
   overflow-y: auto;
+}
+
+/* V8: phone layout. The fleet view (fleet.css) assumes these paddings. */
+@media (max-width: 760px) {
+  .header {
+    padding: 1rem;
+  }
+
+  .header h1 {
+    font-size: 1.25rem;
+  }
+
+  .tabs {
+    padding: 0.5rem 1rem;
+  }
+
+  .tabs button {
+    padding: 0.75rem 1rem;
+    min-height: 44px;
+  }
+
+  .content {
+    padding: 1rem;
+  }
 }
