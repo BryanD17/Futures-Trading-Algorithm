@@ -112,7 +112,9 @@ public class TradingEngineMain {
             System.exit(2);
         }
         try {
-            LiveEngineRunner.run();
+            // V8: accounts.keys set = the N-account engine; without it the single-account runner, as before.
+            if (EngineFacade.getInstance().getFleet().registry().isConfiguredByKeys()) FleetEngineRunner.run();
+            else LiveEngineRunner.run();
         } catch (Exception e) {
             System.err.println("❌ LIVE did not start: " + e.getMessage());
             System.exit(1);

@@ -95,12 +95,37 @@ public class LiveEngineRunner {
             com.topstep.trading.strategy.stdvote.StdvOteFactory.isEnabled()
                     && config.getBoolean("engine.multiInstrument", true);
 
-    /** The one strategy whose signals may become orders. An unreadable value throws here, before any connection. */
-    private final LiveStrategy liveStrategy = LiveStrategy.fromConfig();
-    /** Null under {@code live.strategy=V7}. */
+    /**
+     * The one strategy whose signals may become orders. Single account: {@code live.strategy}, and an unreadable value
+     * throws here, before any connection. V8 fleet: the account's assignment ({@code MM} = COMBINED, {@code TSS}).
+     */
+    private final LiveStrategy liveStrategy;
+    /** Null under {@code live.strategy=V7} and {@code TSS}. */
     private final MomentumTrader momentum;
     /** Shared size and daily limits; null unless {@code live.strategy=COMBINED}. */
     private final com.topstep.trading.risk.CombinedLimits combined;
+    // V8 (docs/v8/TSS.md): live.strategy=TSS on the single account "A", or the TSS account of the fleet; both null otherwise.
+    private final com.topstep.trading.strategy.tss.TssConfig tssConfig;
+    private final com.topstep.trading.strategy.tss.TssTrader tss;
+
+    // ── V8 (docs/v8/MULTI_ACCOUNT_SPEC.md): this runner as ONE account of the fleet ──
+    /** The fleet this runner reports to and asks before every entry; null for the single-account engine (as before V8). */
+    private final com.topstep.trading.fleet.Fleet fleet;
+    /** The account this runner trades ({@code A}, {@code B}); null for the single-account engine. */
+    private final com.topstep.trading.fleet.AccountConfig fleetAccount;
+    /**
+     * A TSS account of the fleet needs MNQ candles and the order path only: no V7 stack (its registries are one per
+     * process, and the MM account owns them), no SMT feeds. The runner subscribes MNQ itself.
+     */
+    private final boolean lean;
+    /** Only one runner per process registers with {@link EngineFacade} (the legacy single-account views). */
+    private final boolean registersWithFacade;
+    /** V8: the fleet core's phase tracker behind the TSS strategy; null unless this is a fleet TSS account. */
+    private final com.topstep.trading.risk.PhaseTracker tssPhase;
+    /** V8: the latest decision lines of this account's strategies, for the fleet views ({@code /api/strategies/today}). */
+    private final java.util.Deque<com.topstep.trading.event.GateDecisionEvent> recentDecisions = new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private static final int RECENT_DECISIONS = 400;
+    private volatile com.topstep.trading.fleet.AccountView.Decision lastDecision;
 
     /** V5 Agent 01 wiring check: set at the first candle this runner sees. */
     private final AtomicBoolean firstCandleSeen = new AtomicBoolean(false);
@@ -231,7 +256,12 @@ public class LiveEngineRunner {
      */
     public LiveEngineRunner(double startingBalance, RiskLimits riskLimits) {
         this(startingBalance, riskLimits, enabledCredentials(), null, Clock.systemUTC(),
-                java.nio.file.Path.of(System.getProperty("user.home"), "topstep-trading", "engine-orders.txt"));
+                java.nio.file.Path.of(System.getProperty("user.home"), "topstep-trading", "engine-orders.txt"), null, null, true, 0);
+    }
+
+    /** V8: where the single-account runner keeps its order store and state files. */
+    static java.nio.file.Path defaultOrderStore() {
+        return java.nio.file.Path.of(System.getProperty("user.home"), "topstep-trading", "engine-orders.txt");
     }
 
     private static TopstepCredentials enabledCredentials() {
@@ -246,20 +276,53 @@ public class LiveEngineRunner {
     /** Tests: the real wiring on a fake broker, a fixed clock and a temporary order store. */
     LiveEngineRunner(double startingBalance, RiskLimits riskLimits, TradingConnector fake, Clock clock,
                      java.nio.file.Path orderStore) {
-        this(startingBalance, riskLimits, null, java.util.Objects.requireNonNull(fake), clock, orderStore);
+        this(startingBalance, riskLimits, null, java.util.Objects.requireNonNull(fake), clock, orderStore, null, null, true, 0);
+    }
+
+    /**
+     * V8: one account of the fleet ({@code FleetEngineRunner} builds one per enabled account with a strategy).
+     *
+     * @param connector  this account's connector (a session child of the login's connector, or a fake)
+     * @param account    the account's assignment: {@code MM} runs today's COMBINED path, {@code TSS} the Tri-Session Scalp
+     * @param primary    registers with the facade (legacy views) and runs the follower; exactly one runner per process
+     */
+    LiveEngineRunner(double startingBalance, RiskLimits riskLimits, TopstepCredentials credentials, TradingConnector connector,
+                     Clock clock, java.nio.file.Path orderStore, com.topstep.trading.fleet.Fleet fleet,
+                     com.topstep.trading.fleet.AccountConfig account, boolean primary) {
+        this(startingBalance, riskLimits, credentials, java.util.Objects.requireNonNull(connector), clock, orderStore,
+                java.util.Objects.requireNonNull(fleet), java.util.Objects.requireNonNull(account), primary, 0);
     }
 
     private LiveEngineRunner(double startingBalance, RiskLimits riskLimits, TopstepCredentials credentials,
-                             TradingConnector injected, Clock clock, java.nio.file.Path orderStore) {
+                             TradingConnector injected, Clock clock, java.nio.file.Path orderStore,
+                             com.topstep.trading.fleet.Fleet fleet, com.topstep.trading.fleet.AccountConfig fleetAccount, boolean primary,
+                             int overloadMarker) {   // the marker only tells this constructor from the fleet one above
         this.credentials = credentials;
         this.clock = clock;
         this.orderStore = orderStore;
+        this.fleet = fleet;
+        this.fleetAccount = fleetAccount;
+        this.registersWithFacade = primary;
+        if (fleetAccount == null) {
+            this.liveStrategy = LiveStrategy.fromConfig();
+            this.lean = false;
+        } else {
+            switch (fleetAccount.strategy()) {
+                case MM -> this.liveStrategy = LiveStrategy.COMBINED;
+                case TSS -> this.liveStrategy = LiveStrategy.TSS;
+                default -> throw new IllegalStateException("account " + fleetAccount.key() + " runs " + fleetAccount.strategy() + ": nothing to run");
+            }
+            this.lean = fleetAccount.strategy() == com.topstep.trading.fleet.StrategyKind.TSS;
+        }
         this.journalService = injected == null ? new TradeJournalService()
-                : new TradeJournalService(orderStore.resolveSibling("trade_journal.json"));
-        String account = credentials == null ? "TEST" : credentials.accountId;
+                : new TradeJournalService(orderStore.resolveSibling(fleetAccount == null ? "trade_journal.json" : "trade_journal." + fleetAccount.key() + ".json"));
+        String account = fleetAccount != null ? fleetAccount.key() + " (id " + fleetAccount.maskedId() + ")"
+                : credentials == null ? "TEST" : credentials.accountId;
 
         // Express Funded Accounts start at $0
-        this.isExpressAccount = account.toUpperCase().contains("EXPRESS");
+        this.isExpressAccount = fleetAccount != null
+                ? fleetAccount.accountClass() == com.topstep.trading.fleet.AccountClass.XFA || fleetAccount.id().toUpperCase().contains("EXPRESS")
+                : account.toUpperCase().contains("EXPRESS");
 
         // For Express accounts, override starting balance to $0
         // Express accounts track P&L from zero, not from a funded amount
@@ -273,7 +336,16 @@ public class LiveEngineRunner {
                 .maxDailyLoss(combined.settings().maxDailyLoss())
                 .maxContracts(com.topstep.trading.risk.CombinedLimits.MAX_CONTRACTS)
                 .build();
+        // V8: TSS sizes its own trade (tss.contracts, tss.stopDollars); in LIVE the per-trade budget follows it, the account rails stay.
+        this.tssConfig = liveStrategy == LiveStrategy.TSS ? com.topstep.trading.strategy.tss.TssConfig.fromConfig() : null;
+        if (tssConfig != null && fleetAccount != null) {
+            // Spec section 4: a TSS account of the fleet has the account's MLL and the tss.* limits, not model 1's $1,000 day.
+            double day = tssConfig.maxDailyLoss() > 0 ? tssConfig.maxDailyLoss() : this.riskLimits.getMaxLossLimit();
+            this.riskLimits = this.riskLimits.toBuilder().maxDailyLoss(day).build();
+        }
+        if (tssConfig != null) this.riskLimits = tssConfig.riskLimits(this.riskLimits);
         riskLimits = this.riskLimits;
+        this.tssPhase = tssConfig != null && fleetAccount != null ? newTssPhaseTracker() : null;
 
         if (isExpressAccount) {
             System.out.println("═══════════════════════════════════════════════════════════════");
@@ -329,6 +401,7 @@ public class LiveEngineRunner {
             @Override
             public void onPositionOpened(String symbol, OrderSide side, double entryPrice, int quantity) {
                 System.out.println("[LIVE] Position opened: " + symbol + " " + side + " x" + quantity + " @ " + entryPrice);
+                if (fleetAccount != null) syncFleetLedger();   // V8
                 // If exchange callbacks are delayed or unavailable (e.g., order search 4xx), create
                 // a protective bracket immediately using the strategy's recorded stop/target levels
                 // so the position is never left naked.
@@ -384,7 +457,13 @@ public class LiveEngineRunner {
         // STDV+OTE multi-instrument path takes precedence when enabled. The
         // legacy MultiInstrumentEngine is disabled in that case to avoid
         // double signal generation.
-        if (STDV_OTE_MULTI_INSTRUMENT) {
+        if (lean) {
+            // V8: a fleet TSS account. No V7 stack, no SMT feeds: MNQ candles reach the strategies through onMarketData.
+            this.stdvOteMultiEngine = null;
+            this.strategy = null;
+            this.multiEngine = null;
+            System.out.println("[LIVE] account " + fleetAccount.key() + " runs TSS only: no V7 stack, MNQ candles only");
+        } else if (STDV_OTE_MULTI_INSTRUMENT) {
             this.stdvOteMultiEngine =
                     new com.topstep.trading.strategy.stdvote.StdvOteMultiInstrumentEngine(
                             connector, eventBus, strategyContext);
@@ -421,7 +500,8 @@ public class LiveEngineRunner {
             }
         }
 
-        this.momentum = liveStrategy == LiveStrategy.V7 ? null : newMomentumTrader();
+        this.momentum = liveStrategy == LiveStrategy.V7 || liveStrategy == LiveStrategy.TSS ? null : newMomentumTrader();
+        this.tss = tssConfig == null ? null : newTssTrader();   // V8
 
         // Chart-in-memory wiring: register tradeable instruments' tick sizes
         // (sourced from InstrumentCharacteristics — never invented values).
@@ -459,10 +539,7 @@ public class LiveEngineRunner {
                 if (running.get()) {
                     candleHousekeeping(c);
                 }
-                if (combined != null && isLive(c.getTimestamp()) && MomentumTrader.SYMBOL.equals(c.getSymbol()) && !c.isPartial()) {
-                    enforceCombinedLimits(c);   // first, so that a decision of the same candle sees an ended day
-                }
-                if (momentum != null) momentum.onCandle(c);   // replayed ones too: they build today's bars
+                feedStrategies(c);
             });
             stdvOteMultiEngine.setChartEngine(chartEngine);
             stdvOteMultiEngine.setIctLibEngine(ictLibEngine);
@@ -487,7 +564,7 @@ public class LiveEngineRunner {
         }
 
         // Register lifecycle with the facade for dashboard access
-        EngineFacade.getInstance().initializeLifecycle(lifecycle);
+        if (registersWithFacade) EngineFacade.getInstance().initializeLifecycle(lifecycle);
 
         System.out.println("\n  " + livePath.bootLine(riskLimits));
         if (livePath.phaseAware()) {
@@ -500,10 +577,11 @@ public class LiveEngineRunner {
 
         // Subscribe to strategy signals
         eventBus.subscribe(StrategySignalEvent.class, this::handleStrategySignal);
+        if (fleetAccount != null) eventBus.subscribe(com.topstep.trading.event.GateDecisionEvent.class, this::rememberDecision);   // V8
         // AGENT-05.3: the setup that emitted an entry ended — cancel the
         // still-unfilled entry at the broker (order TTL stays the backstop).
-        // Under MOMENTUM a V7 setup owns no order, so its end must not cancel the momentum entry.
-        if (momentum == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
+        // Under MOMENTUM (and V8 TSS) a V7 setup owns no order, so its end must not cancel the momentum entry.
+        if (momentum == null && tss == null) eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, this::handleSetupCancelled);
         if (combined != null) {
             eventBus.subscribe(com.topstep.trading.event.SetupCancelledEvent.class, e -> {
                 if (v7HasTheTrade()) handleSetupCancelled(e);
@@ -622,7 +700,7 @@ public class LiveEngineRunner {
             }
 
             // V7: only now, for an account that was accepted. NONE (nothing is built) while follower.enabled=false.
-            if (follower == LeaderEvents.NONE) follower = LucidFollower.fromConfig();
+            if (follower == LeaderEvents.NONE && (fleetAccount == null || registersWithFacade)) follower = LucidFollower.fromConfig();
 
             // Start the EventBus to process trading signals
             eventBus.start();
@@ -644,19 +722,21 @@ public class LiveEngineRunner {
                 syncFollower();
             }
 
-            // Register with facade
-            EngineFacade.getInstance().initialize(
-                EngineFacade.Mode.LIVE,
-                accountState,
-                executionEngine,
-                riskLimits,
-                strategy,
-                riskEngine
-            );
-            EngineFacade.getInstance().setLiveRunner(this);
-            EngineFacade.getInstance().setChartEngine(chartEngine);
-            EngineFacade.getInstance().setIctLibEngine(ictLibEngine);
-            EngineFacade.getInstance().setConfluenceService(confluenceService);
+            // Register with facade (V8: the primary runner of a fleet only; the others report through the Fleet)
+            if (registersWithFacade) {
+                EngineFacade.getInstance().initialize(
+                    EngineFacade.Mode.LIVE,
+                    accountState,
+                    executionEngine,
+                    riskLimits,
+                    strategy,
+                    riskEngine
+                );
+                EngineFacade.getInstance().setLiveRunner(this);
+                EngineFacade.getInstance().setChartEngine(chartEngine);
+                EngineFacade.getInstance().setIctLibEngine(ictLibEngine);
+                EngineFacade.getInstance().setConfluenceService(confluenceService);
+            }
 
             // V5 Agent 01 (D-14): every handler must be subscribed and the bus
             // running BEFORE the connector can deliver its first candle (the
@@ -669,6 +749,8 @@ public class LiveEngineRunner {
             java.util.List<String> required;
             if (stdvOteMultiEngine != null) {
                 required = stdvOteMultiEngine.symbolsForSubscription();
+            } else if (lean) {
+                required = java.util.List.of(MomentumTrader.SYMBOL);
             } else if (MULTI_INSTRUMENT_MODE && multiEngine != null) {
                 required = java.util.List.of();
             } else {
@@ -684,6 +766,11 @@ public class LiveEngineRunner {
                 }
                 System.out.println("✓ Active: " + stdvOteMultiEngine.getActiveSymbols());
                 System.out.println("✓ SMT feeds: " + stdvOteMultiEngine.getSmtOnlySymbols());
+            } else if (lean) {
+                // V8: the TSS account of the fleet; the connector shares the login's one MNQ poll and replays its history.
+                connector.subscribeMarketData(MomentumTrader.SYMBOL, this::onMarketData);
+                subscribedSymbols.add(MomentumTrader.SYMBOL);
+                System.out.println("✓ Subscribed to market data for " + MomentumTrader.SYMBOL + " (TSS, account " + fleetAccount.key() + ")");
             } else if (MULTI_INSTRUMENT_MODE && multiEngine != null) {
                 // Multi-instrument mode: start the auto-switching engine
                 System.out.println("\n[MULTI-INSTRUMENT] Starting auto-switching engine...");
@@ -743,6 +830,7 @@ public class LiveEngineRunner {
             if (momentum != null) {
                 scheduler.scheduleAtFixedRate(this::checkMomentumFeed, 30, 30, TimeUnit.SECONDS);
             }
+            if (tss != null) scheduler.scheduleAtFixedRate(this::checkTssClock, 30, 30, TimeUnit.SECONDS);   // V8
 
             // Schedule stale order cleanup (every 30 seconds)
             // Cancels orders older than 90 minutes OR when killzone is CLOSING
@@ -832,6 +920,7 @@ public class LiveEngineRunner {
             if (w != null) w.onCandle(candle.getSymbol(), candle.getTimestamp());
 
             candleHousekeeping(candle);
+            if (lean) feedStrategies(candle);   // V8: what the STDV candle tap does for the full runner
 
             // Feed to appropriate engine (only if not paused and not flattening)
             if (!paused.get() && !flatteningPositions.get()) {
@@ -841,6 +930,8 @@ public class LiveEngineRunner {
                 } else if (MULTI_INSTRUMENT_MODE && multiEngine != null) {
                     // Legacy multi-instrument mode
                     multiEngine.onMarketData(candle);
+                } else if (strategy == null) {
+                    // V8 lean runner: the strategies above are the only ones
                 } else {
                     // Single-instrument mode: use fallback strategy. The
                     // signal inherits this candle's MARKET time (RC-15).
@@ -852,7 +943,7 @@ public class LiveEngineRunner {
                     }
                 }
             }
-            publishSetupDecision(candle);
+            if (!lean) publishSetupDecision(candle);   // the V7 setups belong to the MM runner
 
         } catch (Exception e) {
             com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.onMarketData", e);
@@ -904,6 +995,19 @@ public class LiveEngineRunner {
                     Double.NaN, Double.NaN));
             flattenAllPositions("14:45 CT safety net");
         }
+    }
+
+    /**
+     * Momentum, TSS and the COMBINED limits see every MNQ candle (replayed ones build their bars; only a live one can
+     * lead to an order). The STDV candle tap calls this for the full runner, {@link #onMarketData} for the lean one.
+     */
+    private void feedStrategies(Candle c) {
+        if (combined != null && isLive(c.getTimestamp()) && MomentumTrader.SYMBOL.equals(c.getSymbol()) && !c.isPartial()) {
+            enforceCombinedLimits(c);   // first, so that a decision of the same candle sees an ended day
+        }
+        if (momentum != null) momentum.onCandle(c);   // replayed ones too: they build today's bars
+        if (tss != null) tss.onCandle(c);             // V8: same, replayed candles build the 5m bars only
+        if (fleetAccount != null && !c.isPartial()) syncFleetLedger();
     }
 
     /**
@@ -981,6 +1085,7 @@ public class LiveEngineRunner {
         System.out.println(BootSummary.of(
                 connector instanceof TopstepConnector t ? t.describeAccount() : connector.getName(),
                 combined != null ? combined.status(clock.instant(), riskLimits.getRiskPerTrade()) + ", momentum: " + momentum.history().replaceFirst("\\)", "")
+                        : tss != null ? tss.status()   // V8
                         : momentum == null ? liveStrategy.name() : momentum.status(), entryPlanner.settings(),
                 entryPlanner.advisors().status(clock.instant(),
                         stdvOteMultiEngine != null ? stdvOteMultiEngine.getActiveSymbols() : List.of(DEFAULT_SYMBOL)),
@@ -1003,13 +1108,98 @@ public class LiveEngineRunner {
                 config.getDouble("momentum.maxDailyProfit", 0), orderStore.resolveSibling("momentum.state"));
     }
 
+    // ── V8: live.strategy=TSS (docs/v8/TSS.md) ──────────────────────────
+
+    /** Built like the momentum trader: the same engine view, the same preconditions, state next to the order store. */
+    private com.topstep.trading.strategy.tss.TssTrader newTssTrader() {
+        if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
+            throw new IllegalStateException("live.strategy=TSS needs scalp.enabled=false (scalp mode moves the stop to breakeven)");
+        }
+        java.nio.file.Path dir = orderStore.toAbsolutePath().getParent();
+        if (fleetAccount != null) {
+            // V8 fleet: the hedge interlock is the entry gate, the fleet core's PhaseTracker keeps the phase.
+            if (!(connector instanceof BracketBroker)) throw new IllegalStateException("account " + fleetAccount.key() + ": TSS needs a bracket broker");
+            com.topstep.trading.fleet.EntryGate gate = fleet.gate();
+            String key = fleetAccount.key();
+            return new com.topstep.trading.strategy.tss.TssTrader(new MomentumEngine(), tssConfig, key, dir,
+                    (k, root, side) -> gate.allow(k, root, side), new TssPhaseAdapter(tssPhase));
+        }
+        if (stdvOteMultiEngine == null || !stdvOteMultiEngine.getActiveSymbols().contains(com.topstep.trading.strategy.tss.TssTrader.SYMBOL)
+                || !(connector instanceof BracketBroker)) {
+            throw new IllegalStateException("live.strategy=TSS needs engine.multiInstrument=true with "
+                    + com.topstep.trading.strategy.tss.TssTrader.SYMBOL + " in stdvote.symbols.active");
+        }
+        return new com.topstep.trading.strategy.tss.TssTrader(new MomentumEngine(), tssConfig, "A", dir);
+    }
+
+    /** V8 fleet: the phase of a TSS account in the fleet core's tracker ({@code tss-phase.<key>.state}); the day limits stay TSS's own. */
+    private com.topstep.trading.risk.PhaseTracker newTssPhaseTracker() {
+        java.nio.file.Path dir = orderStore.toAbsolutePath().getParent();
+        String key = fleetAccount.key();
+        double dayLoss = tssConfig.maxDailyLoss() > 0 ? tssConfig.maxDailyLoss() : riskLimits.getMaxLossLimit();
+        double dayWin = tssConfig.maxDailyProfit() > 0 ? tssConfig.maxDailyProfit() : Double.POSITIVE_INFINITY;
+        var limits = new com.topstep.trading.risk.PhaseTracker.Limits(fleetAccount.phase(), dayWin, dayLoss,
+                com.topstep.trading.strategy.tss.TssPhaseState.TARGET);
+        return new com.topstep.trading.risk.PhaseTracker("TSS " + key, "accounts." + key + ".phase", limits,
+                com.topstep.trading.risk.PhaseTracker.stateFile(dir, TSS_PHASE_PREFIX, key), accountState::startNewTradingDay);
+    }
+
+    /** V8: {@code tss-phase.<key>.state}; {@code tss.<key>.state} is the strategy's own day file. */
+    static final String TSS_PHASE_PREFIX = "tss-phase";
+
+    /** V8: the TSS strategy asks its phase questions of the fleet core's {@link com.topstep.trading.risk.PhaseTracker}. */
+    private final class TssPhaseAdapter implements com.topstep.trading.strategy.tss.TssPhaseTracker {
+        private final com.topstep.trading.risk.PhaseTracker tracker;
+
+        TssPhaseAdapter(com.topstep.trading.risk.PhaseTracker tracker) { this.tracker = tracker; }
+
+        /** Noon New York of the trading day: its session date is that day, whatever the wall clock says. */
+        private Instant on(java.time.LocalDate day) {
+            return day == null ? clock.instant() : day.atTime(12, 0).atZone(com.topstep.trading.strategy.tss.TssConfig.NEW_YORK).toInstant();
+        }
+
+        @Override public void booked(double pnl, java.time.LocalDate day) { tracker.booked(pnl, on(day)); }
+        @Override public double phaseProfit() { return tracker.snapshot(clock.instant()).phaseProfit(); }
+        @Override public String blocked() {
+            var s = tracker.snapshot(clock.instant());
+            return s.finished() ? tracker.blocked(clock.instant()) : null;   // the day limits are TSS's own
+        }
+        @Override public String status() { return tracker.status(clock.instant()); }
+        @Override public void dayEnded(String why, java.time.LocalDate day) { tracker.endDay(why, on(day)); }
+        @Override public void exposed(boolean open) { tracker.exposed(open); }
+    }
+
+    void checkTssClock() {
+        try {
+            if (running.get()) tss.tick();
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.tssClock", e);
+        }
+    }
+
     // ── live.strategy=COMBINED ──────────────────────────────────────────
 
     private com.topstep.trading.risk.CombinedLimits newCombinedLimits(double accountDailyLoss) {
-        var limits = new com.topstep.trading.risk.CombinedLimits(
-                com.topstep.trading.risk.CombinedLimits.Settings.fromConfig(accountDailyLoss),
-                orderStore.resolveSibling(com.topstep.trading.risk.CombinedLimits.STATE_FILE), accountState::startNewTradingDay);
-        accountState.setRealizedListener(pnl -> limits.booked(pnl, clock.instant()));
+        com.topstep.trading.risk.CombinedLimits limits;
+        if (fleetAccount == null) {
+            limits = new com.topstep.trading.risk.CombinedLimits(
+                    com.topstep.trading.risk.CombinedLimits.Settings.fromConfig(accountDailyLoss),
+                    orderStore.resolveSibling(com.topstep.trading.risk.CombinedLimits.STATE_FILE), accountState::startNewTradingDay);
+        } else {
+            // V8 fleet: the account's own phase, its own state file (combined.<key>.state; today's combined.state becomes A's once).
+            String key = fleetAccount.key();
+            java.nio.file.Path dir = orderStore.toAbsolutePath().getParent();
+            java.nio.file.Path file = com.topstep.trading.risk.PhaseTracker.stateFile(dir, "combined", key);
+            if (com.topstep.trading.fleet.AccountRegistry.DEFAULT_KEY.equals(key)) {
+                file = com.topstep.trading.risk.PhaseTracker.migrateLegacy(dir.resolve(com.topstep.trading.risk.CombinedLimits.STATE_FILE), file);
+            }
+            limits = new com.topstep.trading.risk.CombinedLimits(
+                    com.topstep.trading.risk.CombinedLimits.Settings.fromConfig(
+                            com.topstep.trading.risk.CombinedLimits.Phase.of(fleetAccount.phase()), accountDailyLoss),
+                    file, accountState::startNewTradingDay, "accounts." + key + ".phase");
+        }
+        final com.topstep.trading.risk.CombinedLimits l = limits;
+        accountState.setRealizedListener(pnl -> l.booked(pnl, clock.instant()));
         return limits;
     }
 
@@ -1123,11 +1313,15 @@ public class LiveEngineRunner {
         return l.toBuilder().maxDailyLoss(l.getMaxDailyLoss() + l.getRiskPerTrade()).profitTarget(0).build();
     }
 
-    /** The narrow view of this runner that the momentum strategy works with. */
-    private final class MomentumEngine implements MomentumTrader.Engine {
+    /** The narrow view of this runner that the momentum strategy works with; V8: TSS gets the same view. */
+    private final class MomentumEngine implements MomentumTrader.Engine, com.topstep.trading.strategy.tss.TssTrader.Engine {
         private static final String SYMBOL = MomentumTrader.SYMBOL;
 
         @Override public Instant now() { return clock.instant(); }
+
+        @Override public void telemetry(com.topstep.trading.event.GateDecisionEvent event) {   // V8
+            com.topstep.trading.event.EngineTelemetry.publish(eventBus, event);
+        }
 
         @Override public boolean isLive(Instant candleTime) { return LiveEngineRunner.this.isLive(candleTime); }
 
@@ -1185,12 +1379,174 @@ public class LiveEngineRunner {
 
     private BracketBroker.BrokerSnapshot brokerView() {
         try {
-            return ((BracketBroker) connector).fetchBrokerSnapshot();
+            BracketBroker.BrokerSnapshot view = ((BracketBroker) connector).fetchBrokerSnapshot();
+            feedFleetLedger(view);   // V8
+            return view;
         } catch (Exception e) {
             com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.brokerView", e);
             return null;
         }
     }
+
+    // V8 (docs/v8/FLEET_CORE.md): this account's broker view reaches the fleet ledger; the fleet-wide reconcile of
+    // every account under the login is wired in PR 4. Nothing here decides anything.
+    private void feedFleetLedger(BracketBroker.BrokerSnapshot view) {
+        if (view == null) return;
+        String id;
+        com.topstep.trading.fleet.Fleet f;
+        if (fleetAccount != null) {
+            id = fleetAccount.id();
+            f = fleet;
+        } else {
+            if (credentials == null || !(connector instanceof com.topstep.trading.connector.TopstepConnector)) return;
+            id = credentials.accountId;
+            f = EngineFacade.getInstance().getFleet();
+        }
+        try {
+            var summary = new com.topstep.trading.connector.TopstepConnector.AccountSummary(id, id, true, true, Double.NaN);
+            f.ledger().reconcileOne(
+                    com.topstep.trading.connector.TopstepConnector.toSnapshot(summary, view.positions, view.openOrders, clock.instant()), clock.instant());
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.feedFleetLedger", e);
+        }
+    }
+
+    // ── V8: this account in the fleet (docs/v8/MULTI_ACCOUNT_SPEC.md) ──
+
+    /** Working entry ids this runner told the ledger about, so a gone one is withdrawn. */
+    private final java.util.Set<String> ledgerEntries = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> ledgerRoots = ConcurrentHashMap.newKeySet();
+    /** Side and size of the latest entry sent, per symbol: what a resting ladder of ours would open. */
+    private final Map<String, StrategySignalEvent> lastEntrySignal = new ConcurrentHashMap<>();
+
+    /**
+     * What this account holds and what entry rests, into the fleet ledger at once (between the API reconciles). Called
+     * after every entry, fill, close and candle; cheap, and idempotent.
+     */
+    synchronized void syncFleetLedger() {
+        if (fleetAccount == null) return;
+        try {
+            com.topstep.trading.fleet.FleetLedger ledger = fleet.ledger();
+            String id = fleetAccount.id();
+            Instant now = clock.instant();
+            // What the ledger shows for this account now (its own fills or the last API read): the runner is the authority
+            // for its account between two API reads, so a position it closed leaves the ledger at once.
+            com.topstep.trading.fleet.FleetLedger.AccountSnapshot shown = ledger.snapshot(id);
+            java.util.Set<String> openRoots = new java.util.HashSet<>();
+            for (Position p : accountState.getPositions().values()) {
+                if (p.isFlat()) continue;
+                String root = com.topstep.trading.fleet.FleetLedger.normalizeRoot(p.getSymbol());
+                openRoots.add(root);
+                ledger.position(id, root, com.topstep.trading.fleet.Side.ofLong(p.isLong()), Math.abs(p.getQuantity()), p.getAvgEntryPrice(), now);
+            }
+            java.util.Set<String> toClear = new java.util.HashSet<>(ledgerRoots);
+            if (shown != null) for (var lp : shown.positions()) toClear.add(lp.root());
+            for (String root : toClear) if (!openRoots.contains(root)) ledger.flat(id, root, now);
+            ledgerRoots.clear();
+            ledgerRoots.addAll(openRoots);
+
+            java.util.Set<String> working = new java.util.HashSet<>();
+            for (Order o : executionEngine.getActiveOrders().values()) {
+                if (!o.isActive() || o.getOrderId() == null || o.getOrderId().isEmpty()) continue;
+                working.add(o.getOrderId());
+                ledger.workingEntry(id, o.getOrderId(), o.getSymbol(), com.topstep.trading.fleet.Side.of(o.getSide()), o.getQuantity(), now);
+            }
+            var lm = ladders;
+            for (Map.Entry<String, StrategySignalEvent> e : lastEntrySignal.entrySet()) {
+                if (lm == null || !lm.isActive(e.getKey())) continue;
+                String oid = "ladder:" + e.getKey();
+                working.add(oid);
+                ledger.workingEntry(id, oid, e.getKey(), com.topstep.trading.fleet.Side.of(e.getValue().getSide()), e.getValue().getQuantity(), now);
+            }
+            java.util.Set<String> gone = new java.util.HashSet<>(ledgerEntries);
+            if (shown != null) for (var lo : shown.workingEntries()) gone.add(lo.orderId());
+            for (String oid : gone) if (!working.contains(oid)) ledger.entryDone(id, oid, now);
+            ledgerEntries.clear();
+            ledgerEntries.addAll(working);
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.syncFleetLedger", e);
+        }
+    }
+
+    /** The latest decision lines of this account, for the fleet views. */
+    private void rememberDecision(com.topstep.trading.event.GateDecisionEvent e) {
+        String state = e.getState() == null ? "" : e.getState();
+        if (!(state.equals("SIGNAL") || state.equals("TSS") || state.equals("MOMENTUM") || state.equals("IN_POSITION"))) return;
+        recentDecisions.addLast(e);
+        while (recentDecisions.size() > RECENT_DECISIONS) recentDecisions.pollFirst();
+        lastDecision = new com.topstep.trading.fleet.AccountView.Decision(e.getTimestamp(), e.getGate() + ": " + e.getReason());
+    }
+
+    /** Newest last. */
+    public List<com.topstep.trading.event.GateDecisionEvent> recentDecisions() { return new ArrayList<>(recentDecisions); }
+
+    /** V8: the account this runner trades, or null for the single-account engine. */
+    public com.topstep.trading.fleet.AccountConfig fleetAccount() { return fleetAccount; }
+
+    /** V8: TSS shadow trades booked since the start (empty in LIVE or without TSS). */
+    public List<Trade> tssShadowTrades() { return tss == null ? List.of() : tss.shadowTrades(); }
+
+    /** V8: {@code SHADOW} for a TSS account in shadow mode, else {@code LIVE}. */
+    public String fleetMode() { return tssConfig != null && tssConfig.shadow() ? "SHADOW" : "LIVE"; }
+
+    /** V8: the day and phase of this account's strategy, or null. */
+    public com.topstep.trading.risk.PhaseTracker phaseTracker() {
+        return combined != null ? combined.tracker() : tssPhase;
+    }
+
+    /** Closes the position and cancels the entries of THIS account (the fleet's per-account Flatten). */
+    public void flattenAccount(String reason) {
+        var lm = ladders();
+        if (lm != null) lm.cancelAll(reason);
+        for (Order order : new ArrayList<>(executionEngine.getActiveOrders().values())) {
+            try {
+                if (order.getOrderId() != null && !order.getOrderId().isEmpty()) connector.cancelOrder(order.getOrderId());
+                executionEngine.removeOrderById(order.getSymbol(), order.getOrderId());
+            } catch (Exception e) {
+                com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.flattenAccount", e);
+            }
+        }
+        flattenAllPositions(reason);
+        syncFleetLedger();
+    }
+
+    /** What this account tells the fleet (balance, P&amp;L, position, phase, how to flatten). */
+    public com.topstep.trading.fleet.AccountFeed fleetFeed() {
+        return new com.topstep.trading.fleet.AccountFeed() {
+            @Override public double startingBalance() { return accountState.getStartingBalance(); }
+            @Override public double balance() { return accountState.getCurrentBalance(); }
+            @Override public double todayPnl() { return accountState.getNetDailyPnl() - accountState.getUnrealizedPnL(); }
+            @Override public double openPnl() { return accountState.getUnrealizedPnL(); }
+            @Override public com.topstep.trading.risk.PhaseTracker phaseTracker() { return LiveEngineRunner.this.phaseTracker(); }
+            @Override public com.topstep.trading.fleet.AccountView.PositionView position() {
+                for (Position p : accountState.getPositions().values()) {
+                    if (p.isFlat()) continue;
+                    return new com.topstep.trading.fleet.AccountView.PositionView(p.getSymbol(),
+                            com.topstep.trading.fleet.Side.ofLong(p.isLong()), Math.abs(p.getQuantity()), p.getAvgEntryPrice(), p.getOpenedAt());
+                }
+                return null;
+            }
+            @Override public int workingOrders() {
+                int n = executionEngine.getActiveOrders().size();
+                var lm = ladders;
+                if (lm != null && lm.isActive(MomentumTrader.SYMBOL)) n++;
+                if (bracketManager != null && bracketManager.hasBracket(MomentumTrader.SYMBOL)) n += 2;
+                return n;
+            }
+            @Override public String notFlatReason() {
+                com.topstep.trading.fleet.AccountView.PositionView p = position();
+                if (p != null) return p.side() + " " + p.qty() + " " + p.symbol() + " open";
+                return openTrade();
+            }
+            @Override public com.topstep.trading.fleet.AccountView.Decision lastDecision() { return lastDecision; }
+            @Override public void flatten(String reason) { flattenAccount(reason); }
+            @Override public String mode() { return fleetMode(); }
+            @Override public Instant asOf() { return clock.instant(); }
+        };
+    }
+
+    /** V8: the day and phase limits of this account; null unless {@code live.strategy=COMBINED}. */
+    public com.topstep.trading.risk.CombinedLimits getCombinedLimits() { return combined; }
 
     /**
      * Every flatten under MOMENTUM: the stop is cancelled only after the broker ACCEPTED the closing order, so a close
@@ -1300,6 +1656,7 @@ public class LiveEngineRunner {
                                     multiEngine.getRiskManager().recordPositionOpened(signal.getSymbol(),
                                             signal.getSide() == OrderSide.BUY, price);
                                 }
+                                if (fleetAccount != null) syncFleetLedger();   // V8: the fill reaches the fleet ledger at once
                             },
                             (signal, b) -> {
                                 if (com.topstep.trading.strategy.stdvote.ScalpConfig.isEnabled()) {
@@ -1388,7 +1745,8 @@ public class LiveEngineRunner {
             return;
         }
 
-        boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM;
+        // V8: a TSS entry takes the momentum path (one limit through the market, no ladder, no advisor).
+        boolean isMomentum = signal.getStrategy() == LiveStrategy.MOMENTUM || signal.getStrategy() == LiveStrategy.TSS;
         // V7 setups get the news pause from their advisors; momentum and COMBINED use none, so the pause is asked here.
         String newsPause = isMomentum || combined != null ? entryPlanner.advisors().entryBlock(clock.instant()) : null;
         if (newsPause != null) {
@@ -1396,6 +1754,20 @@ public class LiveEngineRunner {
             publishGate(signal, "NEWS", newsPause, Double.NaN, Double.NaN);
             releaseLatch(signal, "news pause");
             return;
+        }
+
+        // V8 spec 3.2: every entry asks the hedge interlock first; a block skips the signal (exits never ask).
+        if (fleetAccount != null) {
+            com.topstep.trading.fleet.HedgeInterlock.Decision gate = fleet.interlock().check(fleetAccount.key(), signal.getSymbol(),
+                    com.topstep.trading.fleet.Side.of(signal.getSide()));
+            if (!gate.allowed()) {
+                String why = "HEDGE: " + gate.reason();
+                System.out.println("\n⏭ " + signal.getStrategy() + " " + signal.getSide() + " " + signal.getSymbol() + " SKIPPED (account "
+                        + fleetAccount.key() + "): " + why);
+                publishGate(signal, "HEDGE", why, signal.getEntryPrice(), signal.getStopPrice());
+                releaseLatch(signal, "hedge interlock");
+                return;
+            }
         }
 
         if (combined == null) {
@@ -1558,8 +1930,10 @@ public class LiveEngineRunner {
             if (plan != null && ladders() != null) {
                 executionEngine.recordSignalContext(symbol, newTier, parseConfluenceFromReason(signal.getReason()));
                 publishSignalDecision(signal, "APPROVED: ladder " + plan.rungs());
+                lastEntrySignal.put(symbol, signal);
                 if (combined != null) combined.opening(signal.getStrategy());
                 ladders().submit(signal, plan, isMomentum ? MomentumTrader.ENTRY_TTL_MINUTES : entryPlanner.settings().ttlMinutes());
+                if (fleetAccount != null) syncFleetLedger();   // V8: the other account sees this entry at once
                 if (paused.get() || killSwitchActive.get()) ladders().cancelAll("paused / kill switch");   // pressed meanwhile
                 if (combined != null && combined.blocked(clock.instant()) instanceof String why) ladders().cancelAll(why);
                 printAccountStatus();
@@ -1595,6 +1969,7 @@ public class LiveEngineRunner {
                 order.setOrderId(orderId);
                 System.out.println("  Order submitted: " + orderId);
                 publishSignalDecision(signal, "APPROVED: " + decision.getReason());
+                if (fleetAccount != null) syncFleetLedger();   // V8
 
                 printAccountStatus();
 
@@ -2026,6 +2401,7 @@ public class LiveEngineRunner {
 
         // === Lifecycle (AGENT-05.10: shared with the tape harness) ===
         livePath.onPositionClosed(pnl);
+        if (fleetAccount != null) syncFleetLedger();   // V8
     }
 
     /**
@@ -2037,7 +2413,7 @@ public class LiveEngineRunner {
             return;
         }
 
-        if (momentum != null && killSwitchActive.get() && !accountState.getPositions().isEmpty()) {
+        if ((momentum != null || tss != null) && killSwitchActive.get() && !accountState.getPositions().isEmpty()) {
             flattenAllPositions("Kill switch, repeated: the first close failed");
             return;
         }
@@ -2214,8 +2590,8 @@ public class LiveEngineRunner {
 
         // Check current killzone phase
         KillzonePhase currentPhase = killzoneClock.getKillzonePhase(now);
-        // Killzones are a V7 rule; a momentum entry ends after 3 candles anyway.
-        boolean killzoneRule = momentum == null || v7HasTheTrade();
+        // Killzones are a V7 rule; a momentum (or V8 TSS) entry ends after a few candles anyway.
+        boolean killzoneRule = (momentum == null && tss == null) || v7HasTheTrade();
         boolean isKillzoneClosing = killzoneRule && (currentPhase == KillzonePhase.CLOSING);
         boolean isOutsideKillzone = killzoneRule && !killzoneClock.isInKillzone(now);
 
@@ -2361,7 +2737,7 @@ public class LiveEngineRunner {
             for (Position position : accountState.getPositions().values()) {
                 if (position.getQuantity() != 0) {
                     String symbol = position.getSymbol();
-                    if (momentum != null) {
+                    if (momentum != null || tss != null) {   // V8: TSS closes the same way, the stop stays until the close is accepted
                         if (closeKeepingTheStop(position, reason)) symbolsToFlatten.add(symbol);
                         continue;
                     }
@@ -2403,11 +2779,15 @@ public class LiveEngineRunner {
 
     /** Before the connection goes: the result of the last close belongs into the saved day. Fills are polled every 2 s. */
     private void saveDayOnStop() {
-        if (momentum == null) return;
+        if (momentum == null && tss == null) return;
         try {
             for (long end = System.nanoTime() + BOOK_ON_STOP_MS * 1_000_000; unbookedCloses.get() > 0 && System.nanoTime() < end; ) Thread.sleep(50);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        if (tss != null) {   // V8
+            tss.onStop();
+            return;
         }
         momentum.saveDay();
         if (combinedResumed) combined.exposed(openTrade() != null || unbookedCloses.get() > 0);
@@ -2567,7 +2947,7 @@ public class LiveEngineRunner {
         // submitting new market orders during shutdown.
         if (!accountState.getPositions().isEmpty()) {
             System.out.println("⚠️  Positions still open - cancelling protection and clearing state (no flatten orders)");
-            if (momentum != null) {
+            if (momentum != null || tss != null) {
                 System.err.println("❌ A position could not be closed. Its stop stays at the broker: close it in TopstepX.");
             } else if (bracketManager != null) {
                 bracketManager.cancelAllBrackets("Engine shutdown");
@@ -2592,7 +2972,7 @@ public class LiveEngineRunner {
         } else if (MULTI_INSTRUMENT_MODE && multiEngine != null) {
             multiEngine.onSessionEnd();
             multiEngine.stop();
-        } else {
+        } else if (strategy != null) {
             strategy.onSessionEnd();
             strategy.shutdown();
         }
@@ -2603,6 +2983,10 @@ public class LiveEngineRunner {
 
         // Print and persist the session journal
         List<Trade> sessionTrades = executionEngine.getCompletedTrades();
+        if (tss != null && !tss.shadowTrades().isEmpty()) {   // V8: shadow trades go to the journal too, marked SHADOW
+            sessionTrades = new ArrayList<>(sessionTrades);
+            sessionTrades.addAll(tss.shadowTrades());
+        }
         journalService.onSessionEnd(sessionTrades);
 
         // V7: last, because it waits up to 20 s for its own exits.

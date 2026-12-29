@@ -100,6 +100,34 @@ public class TradingWebSocketHandler extends TextWebSocketHandler {
 
         String json = objectMapper.writeValueAsString(update);
         session.sendMessage(new TextMessage(json));
+        sendFleetFrames(session);
+    }
+
+    /**
+     * V8 (docs/v8/MULTI_ACCOUNT_SPEC.md section 6): two more frames per tick, {@code {"type":"accounts","accounts":[AccountView]}}
+     * and {@code {"type":"hedge","hedge":HedgeStatus}}. An invalid account configuration is reported once per frame as
+     * {@code {"type":"accounts","error":...}} instead of breaking the stream.
+     */
+    private void sendFleetFrames(WebSocketSession session) throws IOException {
+        long now = System.currentTimeMillis();
+        Map<String, Object> accounts = new HashMap<>();
+        accounts.put("type", "accounts");
+        accounts.put("timestamp", now);
+        Map<String, Object> hedge = new HashMap<>();
+        hedge.put("type", "hedge");
+        hedge.put("timestamp", now);
+        try {
+            com.topstep.trading.fleet.Fleet fleet = engine.getFleet();
+            accounts.put("accounts", fleet.viewsAsApi());
+            accounts.put("multiAccount", fleet.registry().isMultiAccount());
+            accounts.put("access", fleet.registry().access().toApiMap());
+            hedge.put("hedge", fleet.interlock().status().toApiMap());
+        } catch (RuntimeException e) {
+            accounts.put("error", e.getMessage());
+            hedge.put("error", e.getMessage());
+        }
+        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(accounts)));
+        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(hedge)));
     }
 
     public void shutdown() {

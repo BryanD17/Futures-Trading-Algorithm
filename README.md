@@ -9,6 +9,7 @@ An ICT/SMC futures strategy with two separate ways to trade it. No profit is pro
 | Path | What trades | Status |
 |---|---|---|
 | **Topstep** | the Java engine, on the owner's own computer, through the TopstepX API | off by default (`live.enabled=false`); accepts only a practice account unless changed |
+| **Topstep, V8: two accounts** | the same engine on two accounts under one login: model 1 (`MM`) on A, the Tri-Session Scalp (`TSS`, starts in SHADOW) on B, a hedge interlock between them, the Accounts dashboard | off unless `accounts.keys` is set; owner guide `docs/v8/START_HERE_V8.md`, spec `docs/v8/MULTI_ACCOUNT_SPEC.md` |
 | **TradingView** | the Pine script `pine/dist/LucidICT_v7.pine`, sent through CrossTrade to Lucid accounts | stands alone: `docs/RUNBOOK_TRADINGVIEW.md` |
 
 What V7 adds to the Java engine, everything off by default:

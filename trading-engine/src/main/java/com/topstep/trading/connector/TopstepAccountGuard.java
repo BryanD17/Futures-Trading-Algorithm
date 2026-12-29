@@ -1,7 +1,6 @@
 package com.topstep.trading.connector;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.topstep.trading.config.EngineConfig;
 
 import java.io.IOException;
 import java.util.regex.Pattern;
@@ -20,6 +19,9 @@ import java.util.regex.Pattern;
  *       configuration says: Topstep does not allow the API on Live Funded
  *       accounts (rule H6). The old {@code topstep.allowNonSimulated} key is ignored.</li>
  * </ul>
+ * V8: the policy comes through {@code AccountAccess}, so the dashboard's account-access switch can narrow it at once
+ * (and widen it only at the next start); {@link #require} runs once per configured account id
+ * ({@code TopstepConnector.verifyAccounts}).
  */
 final class TopstepAccountGuard {
 
@@ -29,8 +31,13 @@ final class TopstepAccountGuard {
 
     private TopstepAccountGuard() { }
 
+    /**
+     * V8 (spec 2.5): the policy in force. {@code accounts.json} may narrow {@code topstep.allowedAccounts} at once or
+     * widen it at the next start ({@link com.topstep.trading.fleet.AccountAccess}); {@code simulated=false} is refused
+     * below whatever it says.
+     */
     private static String policy() {
-        return EngineConfig.current().getString("topstep.allowedAccounts", "PRACTICE").trim().toUpperCase(java.util.Locale.ROOT);
+        return com.topstep.trading.fleet.AccountAccess.effective();
     }
 
     static String describePolicy() {

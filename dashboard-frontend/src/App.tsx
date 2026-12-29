@@ -13,7 +13,9 @@ import SimulatorView from './components/SimulatorView'
 import ChallengeEconomicsPanel from './components/ChallengeEconomicsPanel'
 import SetupPanel from './components/SetupPanel'
 import BotChart from './components/BotChart'
+import FleetView from './components/fleet/FleetView'
 import { StatusService } from './services/api'
+import { FleetApi } from './services/fleetApi'
 
 /** The real mode, from GET /api/status. */
 function bannerText(status: any): string {
@@ -29,9 +31,41 @@ function bannerText(status: any): string {
     : 'Research mode — Topstep LIVE is off (live.enabled=false)'
 }
 
+/**
+ * V8: the Accounts (fleet) view is the landing view when the engine runs more
+ * than one account; with one account the existing Overview stays the landing
+ * view and Fleet is a tab. Decided once at mount from GET /api/accounts; an
+ * unreachable or pre-V8 backend keeps today's behaviour.
+ */
+function useLandingTab(setActiveTab: (tab: string) => void): boolean {
+  const [decided, setDecided] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    // Bound the wait so a hung backend never blanks the page: after 2.5 s the
+    // Overview renders and the fleet answer, if it ever comes, is ignored.
+    const deadline = window.setTimeout(() => setDecided(true), 2500)
+    FleetApi.getAccounts()
+      .then(accounts => {
+        if (!cancelled && Array.isArray(accounts) && accounts.length > 1) setActiveTab('fleet')
+      })
+      .catch(() => {
+        /* single-account or pre-V8 backend: Overview stays the landing view */
+      })
+      .finally(() => {
+        if (!cancelled) setDecided(true)
+      })
+    return () => {
+      cancelled = true
+      window.clearTimeout(deadline)
+    }
+  }, [setActiveTab])
+  return decided
+}
+
 function App() {
   const [activeTab, setActiveTab] = useState('overview')
   const [status, setStatus] = useState<any>(null)
+  const landingDecided = useLandingTab(setActiveTab)
 
   useEffect(() => {
     // An unreachable engine must not keep showing its last known mode.
@@ -71,6 +105,12 @@ function App() {
       </div>
 
       <nav className="tabs">
+        <button
+          className={activeTab === 'fleet' ? 'active' : ''}
+          onClick={() => setActiveTab('fleet')}
+        >
+          Accounts
+        </button>
         <button
           className={activeTab === 'overview' ? 'active' : ''}
           onClick={() => setActiveTab('overview')}
@@ -128,10 +168,16 @@ function App() {
       </nav>
 
       <main className="content">
-        <Controls />
-        <PhaseTracker />
-        <PassProbabilityGauge />
-        {activeTab === 'overview' && (
+        {!landingDecided ? null : activeTab === 'fleet' ? (
+          <FleetView />
+        ) : (
+          <>
+            <Controls />
+            <PhaseTracker />
+            <PassProbabilityGauge />
+          </>
+        )}
+        {landingDecided && activeTab === 'overview' && (
           <>
             <EquityFanChart />
             <Overview />

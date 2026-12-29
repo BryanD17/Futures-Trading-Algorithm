@@ -82,6 +82,9 @@ public final class EngineConfig {
             "priceInsideFvg", "nearestObZone", "bprPresent", "viNearby",
             "openingGapMagnet", "poolSweptRecently", "structureState", "chartOteState");
 
+    /** V8: account keys with registered {@code accounts.<key>.*} entries; other keys in {@code accounts.keys} still work (unregistered, warned). */
+    public static final List<String> ACCOUNT_KEYS = List.of("A", "B");
+
     /** Every registered key, in boot-table order. */
     public static final Map<String, Key> KEYS;
     private static final Map<String, String> ALIAS_TO_CANONICAL;
@@ -247,7 +250,19 @@ public final class EngineConfig {
         k.add(secret("topstep.accountId", "TopstepX account id"));
         // V7 (docs/v7/SPEC.md): every feature is OFF by default
         k.add(key("live.enabled", Type.BOOL, "false", "V7: allow LIVE mode (Topstep API, from the owner's own computer)"));
-        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM | COMBINED: what may send LIVE orders; COMBINED = both on MNQ, one position at a time (docs/v7/MODEL1.md); any other value stops the start (docs/v7/MOMENTUM.md)"));
+        k.add(key("live.strategy", Type.ENUM, "V7", "V7 (default) | MOMENTUM | COMBINED | TSS: what may send LIVE orders; COMBINED = V7 and MOMENTUM on MNQ, one position at a time (docs/v7/MODEL1.md); TSS = V8 session scalp, SHADOW by default (docs/v8/TSS.md); any other value stops the start (docs/v7/MOMENTUM.md)"));
+        // V8 (docs/v8/TSS.md): Tri-Session Scalp; every tss.* value is checked at boot, an unreadable one stops the start
+        k.add(key("tss.windows", Type.CSV, "ASIA_OPEN,LONDON_OPEN", "TSS: of ASIA_OPEN (20:00 ET) | LONDON_OPEN (03:00) | LONDON_CLOSE (10:45) | NY_AM (09:30) | NY_PM_CLOSE (15:30); LONDON_CLOSE overlaps MM's hours"));
+        k.add(key("tss.legsPerWindow", Type.INT, "3", "TSS: 15-minute legs from the window start (1-6); leg k starts at window + 15k minutes"));
+        k.add(key("tss.direction", Type.ENUM, "WINDOW_TREND", "TSS: WINDOW_TREND = sign(close of the leg's first 5m candle - open of the window's first candle) | TWO_CANDLE = the leg's first two 5m candles close the same way"));
+        k.add(key("tss.contracts", Type.INT, "20", "TSS: MNQ contracts a trade (1-50); the target and stop distances follow from the dollars at $2 a point"));
+        k.add(key("tss.targetDollars", Type.DOUBLE, "500", "TSS: $ a trade makes at the target, before fees; points = this / (contracts x $2), rounded to the tick"));
+        k.add(key("tss.stopDollars", Type.DOUBLE, "1667", "TSS: $ a trade loses at the stop, before fees; points = this / (contracts x $2), rounded to the tick; LIVE must fit the account's daily loss limit"));
+        k.add(key("tss.maxDailyProfit", Type.DOUBLE, "1500", "TSS: $ (before fees, open trade included) at which the day ends; checked on every 1m candle; 0 = off"));
+        k.add(key("tss.stopAfterLosses", Type.INT, "1", "TSS: losing trades after which the day ends; 0 = never"));
+        k.add(key("tss.maxHoldMinutes", Type.INT, "0", "TSS: close a trade held this long at the market; 0 = hold to target or stop; flat by 16:10 ET at the latest either way"));
+        k.add(key("tss.maxDailyLoss", Type.DOUBLE, "0", "TSS: $ lost (before fees, open trade included) at which the day ends; 0 = off; the account's own daily and maximum loss limits apply regardless"));
+        k.add(key("tss.mode", Type.ENUM, "SHADOW", "TSS: SHADOW (default) = every would-be trade is simulated on the live candles and booked, no order is sent | LIVE = orders go to the broker"));
         k.add(key("momentum.profitLock", Type.BOOL, "false", "MOMENTUM: once the day was up 2R, end it when half of its best result is given back; the floor moves at 30m closes only"));
         k.add(key("momentum.maxDailyProfit", Type.DOUBLE, "0", "MOMENTUM: $ (before fees, open trade included) at which the day ends; checked on every 1m candle; 0 = off"));
         k.add(key("account.phase", Type.ENUM, "EVAL", "COMBINED: EVAL | FUNDED, which daily limits apply; changing it starts a new phase at $0; any other value stops the start"));
@@ -256,7 +271,25 @@ public final class EngineConfig {
         k.add(key("combined.eval.maxDailyLoss", Type.DOUBLE, "1000", "COMBINED, EVAL: $ lost (before fees, open trade included) at which a trading day ends; cannot be switched off"));
         k.add(key("combined.funded.maxDailyLoss", Type.DOUBLE, "700", "COMBINED, FUNDED: $ lost (before fees, open trade included) at which a trading day ends; cannot be switched off"));
         k.add(key("combined.phaseTarget", Type.DOUBLE, "3000", "COMBINED: $ of booked profit at which the phase is done and trading stops"));
-        k.add(key("topstep.allowedAccounts", Type.ENUM, "PRACTICE", "V7: PRACTICE = practice accounts only | SIMULATED = also Combine / Express Funded"));
+        k.add(key("topstep.allowedAccounts", Type.ENUM, "PRACTICE", "V7: PRACTICE = practice accounts only | SIMULATED = also Combine / Express Funded (V8: accounts.json may narrow it at once or widen it at the next start)"));
+        // V8 (docs/v8/MULTI_ACCOUNT_SPEC.md): accounts, hedge interlock, payout tracker
+        k.add(key("accounts.keys", Type.CSV, null, "V8: the accounts the engine runs, e.g. A,B; unset = one account A from accountId + live.strategy + account.phase"));
+        for (String a : ACCOUNT_KEYS) {
+            k.add(secret("accounts." + a + ".id", "V8: TopstepX account name or numeric id of account " + a + " (resolved like accountId)"));
+            k.add(key("accounts." + a + ".strategy", Type.ENUM, null, "V8: MM | TSS | NONE for account " + a + " (MM = Model 1, today's COMBINED); accounts.json overrides"));
+            k.add(key("accounts." + a + ".phase", Type.ENUM, "EVAL", "V8: EVAL | FUNDED for account " + a + "; a change starts the phase at $0"));
+            k.add(key("accounts." + a + ".path", Type.ENUM, "STANDARD", "V8: STANDARD | CONSISTENCY payout path of account " + a + " (payout tracker only)"));
+            k.add(key("accounts." + a + ".class", Type.ENUM, "PRACTICE", "V8: PRACTICE | COMBINE | XFA; COMBINE and XFA need topstep.allowedAccounts=SIMULATED, else the start stops"));
+            k.add(key("accounts." + a + ".enabled", Type.BOOL, "true", "V8: false = account " + a + " is configured but never trades"));
+        }
+        k.add(key("hedge.groups", Type.CSV, "MNQ,NQ;MES,ES", "V8: correlation groups (';' between groups): opposite sides inside a group across accounts are a hedge"));
+        k.add(key("hedge.reconcileSeconds", Type.INT, "30", "V8: how often every account under the login is read from the API; the ledger is stale (entries blocked) after 2x this"));
+        k.add(key("hedge.autoFlatten", Type.BOOL, "true", "V8: a detected hedge flattens the engine-managed position(s) at once; false = alert and pause only"));
+        k.add(key("hedge.window.MM", Type.STRING, "10:00-15:30", "V8: ET window(s) HH:MM-HH:MM[,..] in which an MM account may enter; empty = any time"));
+        k.add(key("hedge.window.TSS", Type.STRING, null, "V8: ET window(s) in which a TSS account may enter; unset = 45 minutes from each tss.windows start (London close off while any account runs MM)"));
+        k.add(key("payout.winningDayDollars", Type.DOUBLE, "150", "V8 payout tracker: net $ a day needs to count as a winning day (standard path)"));
+        k.add(key("payout.requestCap", Type.DOUBLE, "5000", "V8 payout tracker: $ cap of one payout request (max request = min(50% of the balance, cap))"));
+        k.add(key("payout.maxLossLimit", Type.DOUBLE, "2000", "V8 payout tracker: $ maximum loss limit of the account, for the MLL floor read-out"));
         k.add(key("entry.ladder.enabled", Type.BOOL, "false", "V7: split the entry into up to 3 resting limits across the PD array"));
         k.add(key("entry.ladder.weights", Type.CSV, "3,2,1", "V7: contracts per rung, first-reached price first"));
         k.add(key("entry.ladder.ttlMinutes", Type.INT, "90", "V7: cancel unfilled rungs after this many minutes"));
@@ -717,6 +750,12 @@ public final class EngineConfig {
         out.add("TRADE PROFILE: " + getString("trade.profile", "STRICT"));
         out.add("ACCOUNT GUARD: topstep.allowNonSimulated=" + nonSim
                 + (nonSim ? " (IGNORED since V7: real-money accounts are always refused)" : " (practice/simulated accounts only)"));
+        String accountKeys = getRaw("accounts.keys");
+        out.add("FLEET (V8): " + (accountKeys == null || accountKeys.isBlank()
+                ? "one account A from accountId + live.strategy=" + getString("live.strategy", "V7") + " + account.phase=" + getString("account.phase", "EVAL")
+                : "accounts.keys=" + accountKeys.trim())
+                + " | hedge groups " + getString("hedge.groups", "MNQ,NQ;MES,ES") + ", reconcile every " + getInt("hedge.reconcileSeconds", 30)
+                + " s, autoFlatten=" + getBoolean("hedge.autoFlatten", true));
         return out;
     }
 
