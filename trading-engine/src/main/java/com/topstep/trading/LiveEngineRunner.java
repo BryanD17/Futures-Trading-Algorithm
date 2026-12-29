@@ -1185,12 +1185,30 @@ public class LiveEngineRunner {
 
     private BracketBroker.BrokerSnapshot brokerView() {
         try {
-            return ((BracketBroker) connector).fetchBrokerSnapshot();
+            BracketBroker.BrokerSnapshot view = ((BracketBroker) connector).fetchBrokerSnapshot();
+            feedFleetLedger(view);   // V8
+            return view;
         } catch (Exception e) {
             com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.brokerView", e);
             return null;
         }
     }
+
+    // V8 (docs/v8/FLEET_CORE.md): this account's broker view reaches the fleet ledger; the fleet-wide reconcile of
+    // every account under the login is wired in PR 4. Nothing here decides anything.
+    private void feedFleetLedger(BracketBroker.BrokerSnapshot view) {
+        if (credentials == null || view == null || !(connector instanceof com.topstep.trading.connector.TopstepConnector)) return;
+        try {
+            var summary = new com.topstep.trading.connector.TopstepConnector.AccountSummary(credentials.accountId, credentials.accountId, true, true, Double.NaN);
+            EngineFacade.getInstance().getFleet().ledger().reconcileOne(
+                    com.topstep.trading.connector.TopstepConnector.toSnapshot(summary, view.positions, view.openOrders, clock.instant()), clock.instant());
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.feedFleetLedger", e);
+        }
+    }
+
+    /** V8: the day and phase limits of this account; null unless {@code live.strategy=COMBINED}. */
+    public com.topstep.trading.risk.CombinedLimits getCombinedLimits() { return combined; }
 
     /**
      * Every flatten under MOMENTUM: the stop is cancelled only after the broker ACCEPTED the closing order, so a close

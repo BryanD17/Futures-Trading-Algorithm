@@ -207,6 +207,88 @@ public class EngineFacade {
         return confluenceService;
     }
 
+    // ==================== V8: fleet (accounts, hedge interlock, payout) ====================
+
+    /**
+     * V8 (docs/v8/MULTI_ACCOUNT_SPEC.md): the account registry, the fleet ledger, the hedge interlock and the payout
+     * trackers. Created on first use from the engine configuration and {@code ~/topstep-trading}; an invalid account
+     * configuration throws here with the reason, so {@link #startLive()} refuses to start on it.
+     */
+    private volatile com.topstep.trading.fleet.Fleet fleet;
+
+    /** Never null; throws {@link IllegalStateException} when the account configuration is invalid. */
+    public com.topstep.trading.fleet.Fleet getFleet() {
+        com.topstep.trading.fleet.Fleet f = fleet;
+        if (f == null) {
+            synchronized (this) {
+                if (fleet == null) {
+                    fleet = com.topstep.trading.fleet.Fleet.create(engineConfig, EngineFacade::liveAccountIdOrEmpty,
+                            java.nio.file.Path.of(com.topstep.trading.config.EngineConfigLoader.userHome(), "topstep-trading"));
+                    System.out.println("[FLEET] " + fleet.describe());
+                }
+                f = fleet;
+            }
+        }
+        return f;
+    }
+
+    /** Tests: install a fleet built on a temporary directory (or null to rebuild on the next use). */
+    public synchronized void setFleet(com.topstep.trading.fleet.Fleet f) {
+        this.fleet = f;
+    }
+
+    /** Today's single account id for the registry's fallback: read only when LIVE is enabled (V7 H5), else empty. */
+    private static String liveAccountIdOrEmpty() {
+        if (!LiveTradingDisabledException.isLiveEnabled()) return "";
+        try {
+            return com.topstep.trading.connector.TopstepCredentials.load().accountId;
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** V8: the running single account reports to the fleet under the registry's first key until PR 4 runs N accounts. */
+    private void bindSingleAccount(AccountState state, ExecutionEngine exec, LiveEngineRunner live, String mode) {
+        try {
+            com.topstep.trading.fleet.Fleet f = getFleet();
+            String key = f.registry().keys().get(0);
+            f.bind(key, new com.topstep.trading.fleet.AccountFeed() {
+                @Override public double startingBalance() { return state.getStartingBalance(); }
+                @Override public double balance() { return state.getCurrentBalance(); }
+                @Override public double todayPnl() { return state.getNetDailyPnl() - state.getUnrealizedPnL(); }
+                @Override public double openPnl() { return state.getUnrealizedPnL(); }
+                @Override public com.topstep.trading.risk.PhaseTracker phaseTracker() {
+                    com.topstep.trading.risk.CombinedLimits c = live == null ? null : live.getCombinedLimits();
+                    return c == null ? null : c.tracker();
+                }
+                @Override public com.topstep.trading.fleet.AccountView.PositionView position() {
+                    for (Position p : state.getPositions().values()) {
+                        if (p.isFlat()) continue;
+                        return new com.topstep.trading.fleet.AccountView.PositionView(p.getSymbol(),
+                                com.topstep.trading.fleet.Side.ofLong(p.isLong()), Math.abs(p.getQuantity()), p.getAvgEntryPrice(), p.getOpenedAt());
+                    }
+                    return null;
+                }
+                @Override public int workingOrders() { return exec == null ? 0 : exec.getActiveOrders().size(); }
+                @Override public void flatten(String reason) {
+                    if (live == null) throw new IllegalStateException("Flatten only available in LIVE mode");
+                    live.flattenAllPositions(reason);
+                }
+                @Override public String mode() { return mode; }
+            });
+            if (live != null) f.setFlattener((accountId, reason) -> live.flattenAllPositions("HEDGE: " + reason));
+        } catch (RuntimeException e) {
+            com.topstep.trading.event.EngineTelemetry.error("EngineFacade.bindSingleAccount", e);
+        }
+    }
+
+    private void unbindAccounts() {
+        com.topstep.trading.fleet.Fleet f = fleet;
+        if (f == null) return;
+        for (String k : f.registry().keys()) f.unbind(k);
+        f.setFlattener(null);
+    }
+
     // ==================== Control Operations ====================
 
     /**
@@ -229,6 +311,8 @@ public class EngineFacade {
                 null, // Strategy reference not needed by API
                 null  // RiskEngine reference not needed by API
         );
+
+        bindSingleAccount(simRunner.getAccountState(), simRunner.getExecutionEngine(), null, "SIM");   // V8
 
         Thread simThread = new Thread(() -> {
             simRunner.start();
@@ -272,6 +356,9 @@ public class EngineFacade {
             throw new IllegalStateException("Cannot start LIVE while SIM is running. Stop SIM first.");
         }
 
+        // V8: an invalid account configuration (spec 2.1 / 2.5) stops the start here, before any connection.
+        getFleet();
+
         // Create and start new LIVE runner in background thread
         liveRunner = new LiveEngineRunner();
         initialize(Mode.LIVE,
@@ -286,6 +373,7 @@ public class EngineFacade {
         this.accountLifecycle = liveRunner.getLifecycle();
         this.phaseAwareRiskCalculator = liveRunner.getRiskCalculator();
         this.activeRiskProfile = liveRunner.getRiskProfile();
+        bindSingleAccount(liveRunner.getAccountState(), liveRunner.getExecutionEngine(), liveRunner, "LIVE");   // V8
 
         Thread liveThread = new Thread(() -> {
             liveRunner.start();
@@ -405,6 +493,7 @@ public class EngineFacade {
         currentMode = Mode.STOPPED;
         simRunner = null;
         liveRunner = null;
+        unbindAccounts();   // V8
         // Drop the stopped engine's chart so /api/chart serves the honest
         // empty shape (warm=false) instead of a dead engine's stale memory
         // — the dashboard's COLD banner depends on this being truthful.

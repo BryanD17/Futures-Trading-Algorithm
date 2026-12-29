@@ -2328,7 +2328,148 @@ public class TopstepConnector implements BracketBroker {
     }
 
     private JsonNode postAccountQuery(String path) throws Exception {
-        String numericAccountId = getNumericAccountId();
+        return postAccountQuery(path, getNumericAccountId());
+    }
+
+    // ── V8 (docs/v8/MULTI_ACCOUNT_SPEC.md 3.1): read-only view of EVERY account under the login ──
+
+    /** One account as {@code /Account/search} lists it. */
+    public record AccountSummary(String id, String name, boolean canTrade, boolean simulated, double balance) {}
+
+    /**
+     * Every active account under the login (read only; nothing is resolved or guarded here). The fleet reconcile uses
+     * it so that an account the engine does not trade still counts for the hedge interlock.
+     */
+    public java.util.List<AccountSummary> searchAccounts() throws Exception {
+        JsonNode accounts = fetchActiveAccounts();
+        java.util.List<AccountSummary> out = new java.util.ArrayList<>();
+        for (JsonNode a : accounts) {
+            if (!a.hasNonNull("id")) continue;
+            out.add(new AccountSummary(a.get("id").asText(), a.path("name").asText(""), a.path("canTrade").asBoolean(false),
+                a.path("simulated").asBoolean(false), a.path("balance").asDouble(Double.NaN)));
+        }
+        return out;
+    }
+
+    /** Open positions of every account under the login, by numeric account id (POST /Position/searchOpen per account). */
+    public Map<String, java.util.List<BrokerPosition>> searchOpenPositionsAllAccounts() throws Exception {
+        Map<String, java.util.List<BrokerPosition>> out = new java.util.LinkedHashMap<>();
+        for (AccountSummary a : searchAccounts()) {
+            out.put(a.id(), parseOpenPositions(postAccountQuery("/Position/searchOpen", a.id())));
+        }
+        return out;
+    }
+
+    /** Working orders of every account under the login, by numeric account id (POST /Order/searchOpen per account). */
+    public Map<String, java.util.List<BrokerOrder>> searchOpenOrdersAllAccounts() throws Exception {
+        Map<String, java.util.List<BrokerOrder>> out = new java.util.LinkedHashMap<>();
+        for (AccountSummary a : searchAccounts()) {
+            out.put(a.id(), parseOpenOrders(postAccountQuery("/Order/searchOpen", a.id())));
+        }
+        return out;
+    }
+
+    /**
+     * What the fleet ledger reconciles with: positions and working ENTRY orders of every account under the login, one
+     * {@code /Account/search} and two queries per account. Throws when any call fails: the ledger then goes stale and
+     * blocks entries by itself (fail closed). Account ids are the numeric ids; names are carried for display.
+     */
+    public java.util.List<com.topstep.trading.fleet.FleetLedger.AccountSnapshot> fetchFleetSnapshots() throws Exception {
+        java.util.List<com.topstep.trading.fleet.FleetLedger.AccountSnapshot> out = new java.util.ArrayList<>();
+        Instant now = Instant.now();
+        for (AccountSummary a : searchAccounts()) {
+            java.util.List<BrokerPosition> positions = parseOpenPositions(postAccountQuery("/Position/searchOpen", a.id()));
+            java.util.List<BrokerOrder> orders = parseOpenOrders(postAccountQuery("/Order/searchOpen", a.id()));
+            out.add(toSnapshot(a, positions, orders, now));
+        }
+        return out;
+    }
+
+    /**
+     * Pure: a broker view becomes a ledger row. An order is an ENTRY when there is no position in its root, or when it
+     * would add to the position's side; a working order against an open position is its stop or target.
+     */
+    public static com.topstep.trading.fleet.FleetLedger.AccountSnapshot toSnapshot(AccountSummary a, java.util.List<BrokerPosition> positions,
+                                                                             java.util.List<BrokerOrder> orders, Instant now) {
+        java.util.List<com.topstep.trading.fleet.FleetLedger.LedgerPosition> ps = new java.util.ArrayList<>();
+        Map<String, Boolean> longByRoot = new java.util.HashMap<>();
+        for (BrokerPosition p : positions) {
+            String root = com.topstep.trading.fleet.FleetLedger.normalizeRoot(p.contractId.isEmpty() ? p.symbol : p.contractId);
+            longByRoot.put(root, p.isLong);
+            ps.add(new com.topstep.trading.fleet.FleetLedger.LedgerPosition(root, com.topstep.trading.fleet.Side.ofLong(p.isLong), p.size,
+                p.averagePrice, now));
+        }
+        java.util.List<com.topstep.trading.fleet.FleetLedger.LedgerOrder> os = new java.util.ArrayList<>();
+        for (BrokerOrder o : orders) {
+            String root = com.topstep.trading.fleet.FleetLedger.normalizeRoot(o.contractId.isEmpty() ? o.symbol : o.contractId);
+            Boolean isLong = longByRoot.get(root);
+            boolean buys = o.side == OrderSide.BUY;
+            if (isLong != null && isLong != buys) continue;   // reduces the position: a stop or a target, not an entry
+            os.add(new com.topstep.trading.fleet.FleetLedger.LedgerOrder(o.orderId, root, com.topstep.trading.fleet.Side.of(o.side), o.size, now));
+        }
+        return new com.topstep.trading.fleet.FleetLedger.AccountSnapshot(a.id(), a.name(), false, ps, os, now,
+            com.topstep.trading.fleet.FleetLedger.Source.API);
+    }
+
+    // ── V8 (spec 2.1, 2.5; invariant 6): every configured id through the guard ──
+
+    /**
+     * Runs {@link TopstepAccountGuard#require} and the declared-class check on EVERY configured account id, after one
+     * {@code /Account/search}. The first id that is missing, refused, or whose API name contradicts its declared class
+     * throws, and the start stops. Resolves nothing and sends nothing.
+     */
+    public void verifyAccounts(Map<String, com.topstep.trading.fleet.AccountClass> idToClass) throws Exception {
+        if (authToken == null) authenticate();
+        verifyAll(fetchActiveAccounts(), idToClass);
+    }
+
+    /** Pure part of {@link #verifyAccounts}. */
+    static void verifyAll(JsonNode accounts, Map<String, com.topstep.trading.fleet.AccountClass> idToClass) throws IOException {
+        for (Map.Entry<String, com.topstep.trading.fleet.AccountClass> e : idToClass.entrySet()) {
+            String wanted = e.getKey();
+            JsonNode found = null;
+            for (JsonNode account : accounts) {
+                String accId = account.path("id").asText("");
+                String accName = account.path("name").asText("");
+                if (accName.equals(wanted) || accId.equals(wanted)) {
+                    found = account;
+                    break;
+                }
+            }
+            if (found == null) {
+                throw new IOException("ACCOUNT REFUSED '" + wanted + "': not among the active accounts of this login");
+            }
+            TopstepAccountGuard.require(found);
+            com.topstep.trading.fleet.AccountClass declared = e.getValue();
+            com.topstep.trading.fleet.AccountClass byName = com.topstep.trading.fleet.AccountClass.ofApiName(found.path("name").asText(""));
+            if (declared != null && declared != byName) {
+                throw new IOException("ACCOUNT REFUSED '" + found.path("name").asText("") + "': configured as " + declared
+                    + " but its TopstepX name says " + byName + ". Fix accounts.<key>.class (or the id) and start again.");
+            }
+            logger.info("Account {} verified: {} ({})", found.path("name").asText(""), declared, TopstepAccountGuard.describePolicy());
+        }
+    }
+
+    /** The {@code accounts} array of {@code POST /Account/search} (active accounts only). */
+    private JsonNode fetchActiveAccounts() throws Exception {
+        Request request = new Request.Builder()
+            .url(apiUrl + "/Account/search")
+            .header("Authorization", "Bearer " + authToken)
+            .post(jsonBody(objectMapper.writeValueAsString(Map.of("onlyActiveAccounts", true))))
+            .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            if (!response.isSuccessful()) {
+                String body = response.body() != null ? response.body().string() : "No body";
+                throw new IOException("Account search failed: " + response.code() + " - " + body);
+            }
+            JsonNode json = objectMapper.readTree(response.body().string());
+            JsonNode accounts = json.has("accounts") ? json.get("accounts") : json;
+            if (!accounts.isArray()) throw new IOException("Account search returned no account list");
+            return accounts;
+        }
+    }
+
+    private JsonNode postAccountQuery(String path, String numericAccountId) throws Exception {
         String body = objectMapper.writeValueAsString(Map.of("accountId", Integer.parseInt(numericAccountId)));
         Request request = new Request.Builder()
             .url(apiUrl + path)
