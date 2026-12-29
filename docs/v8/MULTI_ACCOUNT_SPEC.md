@@ -71,6 +71,18 @@ Per-account strategy state files: `combined.A.state`, `tss.B.state`, etc. (today
 - Every change is appended to `~/topstep-trading/account_changes.log` (time, who, before, after) and shown in the dashboard's change log.
 - A change takes effect on the next decision tick, never mid-order.
 
+### 2.5 Account class: practice, eval (Combine) or funded (XFA)
+
+Each account carries `accounts.<key>.class = PRACTICE | COMBINE | XFA` (default `PRACTICE`). It is informational for the trackers and **decides which guard policy the engine needs**:
+
+- `PRACTICE` accounts trade under today's default `topstep.allowedAccounts=PRACTICE`.
+- `COMBINE` and `XFA` accounts need `topstep.allowedAccounts=SIMULATED`. Topstep allows API trading on these because they are simulated; it never allows it on a Live Funded account, and `TopstepAccountGuard` keeps refusing anything with `simulated=false` whatever the setting says.
+- Boot stops with a clear error when an account's class needs `SIMULATED` and the policy is `PRACTICE`, and when the API reports an account whose name/flags don't match its declared class (a Combine id declared PRACTICE, or the reverse).
+
+**Dashboard control (section 7, Fleet header → "Account access"):** a switch between *Practice only* and *Practice + eval/funded (Combine, XFA)*. Turning eval/funded on is a three-step action: it shows which configured accounts become tradeable, requires the operator to type the account's name, and then writes `topstep.allowedAccounts=SIMULATED` to `~/topstep-trading/accounts.json` (overriding the properties file like every other runtime setting) and logs the change. It takes effect at the next engine start, never while running: the dashboard says so and offers "Stop engine now". Turning it off is one step and takes effect immediately for new entries. Per-account `class` is set in the Assign dialog next to phase and path. The API: `GET/PATCH /api/fleet/access` → `{policy:'PRACTICE'|'SIMULATED', effectiveAtRestart:boolean, accountsAffected:[key]}`, and `class` on `AccountView` and in the PATCH body.
+
+This is the one place the owner's explicit click is the authorisation to trade a real evaluation or funded account; the engine never widens the policy by itself.
+
 ## 3. Hedge interlock
 
 ### 3.1 FleetLedger
@@ -137,7 +149,8 @@ Per account, from booked trading days (Topstep day, 17:00 CT roll, day locks 16:
 |---|---|
 | `GET /api/accounts` | list of `AccountView` |
 | `GET /api/accounts/{key}` | one `AccountView` |
-| `PATCH /api/accounts/{key}` | `{strategy?, phase?, path?, enabled?, paused?}` → 200 `AccountView`, 409 `{reason}` when not flat |
+| `PATCH /api/accounts/{key}` | `{strategy?, phase?, path?, accountClass?, enabled?, paused?}` → 200 `AccountView`, 409 `{reason}` when not flat |
+| `GET /api/fleet/access`, `PATCH /api/fleet/access` | `{policy, effectiveAtRestart, accountsAffected}`; PATCH body `{policy, confirmAccountName}` (section 2.5) |
 | `POST /api/accounts/{key}/flatten` | closes that account's position and cancels its orders |
 | `POST /api/accounts/{key}/payout-taken` | `{amount}` → tracker resets, MLL to $0 |
 | `GET /api/hedge/status` | `HedgeStatus` |
@@ -150,7 +163,7 @@ Per account, from booked trading days (Topstep day, 17:00 CT roll, day locks 16:
 type StrategyKind = 'MM' | 'TSS' | 'NONE';
 interface AccountView {
   key: string; id: string; displayName: string; strategy: StrategyKind; mode: 'LIVE'|'SHADOW';
-  phase: 'EVAL'|'FUNDED'; path: 'STANDARD'|'CONSISTENCY'; enabled: boolean; paused: boolean;
+  phase: 'EVAL'|'FUNDED'; path: 'STANDARD'|'CONSISTENCY'; accountClass: 'PRACTICE'|'COMBINE'|'XFA'; enabled: boolean; paused: boolean;
   balance: number; phaseProfit: number; todayPnl: number; openPnl: number;
   mllFloor: number; roomToMll: number; dayLossRoom: number | null; dayWinRoom: number | null;
   position: { symbol: string; side: 'LONG'|'SHORT'; qty: number; avgPrice: number; since: string } | null;
@@ -171,7 +184,7 @@ All control endpoints keep today's 403 when `live.enabled=false` and 409 when th
 
 New top-level view **Accounts** (default landing when `accounts.keys` has more than one key). Design artifact: "LucidICT Fleet Dashboard" (Claude Design, Dec 28). Screens:
 
-1. **Fleet header**: global kill switch, engine mode, hedge interlock light (green = reconciled < 60 s and no block in the last hour; amber = blocks today; red = hedge detected / paused), last reconcile age.
+1. **Fleet header**: global kill switch, the Account access switch (section 2.5: Practice only / Practice + eval & funded), engine mode, hedge interlock light (green = reconciled < 60 s and no block in the last hour; amber = blocks today; red = hedge detected / paused), last reconcile age.
 2. **Account cards** (one per account): strategy badge (MM / TSS / NONE) with LIVE/SHADOW tag, phase and path chips, balance and phase progress bar to $3,000, MLL floor with room, today's P&L with room to the day's win and loss limits, open position (side, qty, entry, open P&L, since), status, last decision line, per-account Pause / Flatten / Kill.
 3. **Assign strategy** dialog: pick strategy, phase, path; shows "account must be flat" state and the interlock consequence ("both accounts will trade MNQ; TSS London close stays off"). Two-step confirm. Writes the change log.
 4. **Hedge interlock panel**: ledger table (every account under the login, managed or not), blocks and events timeline, Acknowledge button when red, settings read-out (groups, reconcile seconds, auto-flatten).
