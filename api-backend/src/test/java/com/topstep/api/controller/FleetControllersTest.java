@@ -36,7 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * V8 spec section 6 against the real registry on a temporary directory: the single-account fallback answers,
  * controls keep the 403 gate, a non-flat account answers 409 (invariant 3), the hedge and change endpoints.
  */
-@WebMvcTest(controllers = {AccountsController.class, HedgeController.class, ChangesController.class, FleetAccessController.class})
+@WebMvcTest(controllers = {AccountsController.class, HedgeController.class, ChangesController.class, FleetAccessController.class, StrategiesController.class})
 @AutoConfigureMockMvc
 @DisplayName("V8 fleet endpoints (/api/accounts, /api/hedge, /api/changes, /api/fleet/access)")
 class FleetControllersTest {
@@ -100,6 +100,8 @@ class FleetControllersTest {
         mockMvc.perform(patch("/api/fleet/access").contentType(MediaType.APPLICATION_JSON).content("{\"policy\":\"PRACTICE\"}")).andExpect(status().isForbidden());
         // reads always answer
         mockMvc.perform(get("/api/hedge/status")).andExpect(status().isOk());
+        // the strategy feed is optional: 404 without a running fleet engine, and the dashboard falls back (DASHBOARD.md deviation 1)
+        mockMvc.perform(get("/api/strategies/today")).andExpect(status().isNotFound()).andExpect(jsonPath("$.reason").value(containsString("fleet engine")));
         mockMvc.perform(get("/api/changes")).andExpect(status().isOk()).andExpect(jsonPath("$.count").value(0));
         mockMvc.perform(get("/api/fleet/access")).andExpect(status().isOk()).andExpect(jsonPath("$.policy").value("PRACTICE"));
     }
@@ -139,7 +141,9 @@ class FleetControllersTest {
 
         mockMvc.perform(get("/api/changes").param("limit", "10")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.changes[0].field").value("flatten"))
+                .andExpect(jsonPath("$.changes[0].after.flatten").value("test"))
                 .andExpect(jsonPath("$.changes[1].field").value("accountClass"))
+                .andExpect(jsonPath("$.changes[1].before.accountClass").value("PRACTICE"))
                 .andExpect(jsonPath("$.changes[2].field").value("path"))
                 .andExpect(jsonPath("$.changes[3].field").value("paused"))
                 .andExpect(jsonPath("$.changes[3].who").value("dashboard"));
@@ -166,7 +170,9 @@ class FleetControllersTest {
                 .andExpect(jsonPath("$.stale").value(true))
                 .andExpect(jsonPath("$.detected").value(false))
                 .andExpect(jsonPath("$.pausedForHedge").value(false))
-                .andExpect(jsonPath("$.settings.groups").value("MNQ,NQ;ES,MES"))
+                .andExpect(jsonPath("$.settings.groups[0][0]").value("MNQ"))
+                .andExpect(jsonPath("$.settings.groups[1][1]").value("MES"))
+                .andExpect(jsonPath("$.settings.groupsText").value("MNQ,NQ;ES,MES"))
                 .andExpect(jsonPath("$.settings.reconcileSeconds").value(30));
         fleet.interlock().check("A", "MNQ", Side.LONG);
         mockMvc.perform(get("/api/hedge/events").param("limit", "5")).andExpect(status().isOk())

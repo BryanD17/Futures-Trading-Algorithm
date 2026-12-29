@@ -145,7 +145,7 @@ export default function FleetHeader({
             <span className="fl-light__age">
               {hedge ? (
                 <>
-                  reconciled <Mono>{Math.round(hedge.ledgerAgeSeconds)}s</Mono> ago
+                  {hedge.ledgerAgeSeconds == null ? 'never reconciled' : <>reconciled <Mono>{Math.round(hedge.ledgerAgeSeconds)}s</Mono> ago</>}
                 </>
               ) : (
                 'no ledger status'

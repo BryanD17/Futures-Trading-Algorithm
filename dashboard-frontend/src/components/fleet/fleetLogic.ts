@@ -60,9 +60,14 @@ export function interlockLight(
   const recentBlock = events.some(
     (e) => e.kind === 'HEDGE_BLOCK' && nowMs - Date.parse(e.at) <= BLOCK_LOOKBACK_MS,
   )
-  if (status.stale || status.ledgerAgeSeconds >= RECONCILE_FRESH_SECONDS) return 'amber'
+  if (status.stale || (status.ledgerAgeSeconds ?? Infinity) >= RECONCILE_FRESH_SECONDS) return 'amber'
   if (status.blocksToday > 0 || recentBlock) return 'amber'
   return 'green'
+}
+
+/** "12 s" for an age, "never reconciled" before the first reconcile (the engine sends null then). */
+export function ledgerAge(seconds: number | null | undefined): string {
+  return seconds == null ? 'never reconciled' : `${Math.round(seconds)} s`
 }
 
 export function interlockLabel(light: InterlockLight, status: HedgeStatus | null | undefined): string {
@@ -70,7 +75,7 @@ export function interlockLabel(light: InterlockLight, status: HedgeStatus | null
     case 'red':
       return status?.pausedForHedge ? 'Hedge detected, entries paused' : 'Hedge detected'
     case 'amber':
-      if (status?.stale) return `Ledger stale (${Math.round(status.ledgerAgeSeconds)} s)`
+      if (status?.stale) return `Ledger stale (${ledgerAge(status.ledgerAgeSeconds)})`
       return `${status?.blocksToday ?? 0} block${status?.blocksToday === 1 ? '' : 's'} today`
     case 'green':
       return 'Reconciled, no blocks'

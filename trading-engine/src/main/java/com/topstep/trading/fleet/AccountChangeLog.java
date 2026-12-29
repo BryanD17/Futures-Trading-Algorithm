@@ -31,8 +31,13 @@ public final class AccountChangeLog {
             m.put("who", who);
             m.put("account", account);
             m.put("field", field);
-            m.put("before", before);
-            m.put("after", after);
+            // The dashboard contract (docs/v8/DASHBOARD.md deviation 3): before/after are flat field -> value maps.
+            Map<String, Object> b = new java.util.LinkedHashMap<>();
+            b.put(field, before);
+            Map<String, Object> a = new java.util.LinkedHashMap<>();
+            a.put(field, after);
+            m.put("before", b);
+            m.put("after", a);
             return m;
         }
     }

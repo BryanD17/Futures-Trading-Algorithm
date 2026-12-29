@@ -154,7 +154,10 @@ public final class HedgeInterlock implements EntryGate {
             m.put("blocksToday", blocksToday);
             m.put("lastEvent", lastEvent == null ? null : lastEvent.toApiMap());
             Map<String, Object> s = new LinkedHashMap<>();
-            s.put("groups", settings.describeGroups());
+            List<List<String>> groups = new ArrayList<>();   // the dashboard contract: [["MNQ","NQ"],["ES","MES"]]
+            for (Set<String> g : settings.groups()) groups.add(new ArrayList<>(g));
+            s.put("groups", groups);
+            s.put("groupsText", settings.describeGroups());
             s.put("reconcileSeconds", settings.reconcileSeconds());
             s.put("autoFlatten", settings.autoFlatten());
             m.put("settings", s);

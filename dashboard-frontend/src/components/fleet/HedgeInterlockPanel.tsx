@@ -103,7 +103,7 @@ export default function HedgeInterlockPanel({ hedge, events, accounts, now, cont
           </span>
         </span>
       }
-      subtitle={hedge ? <>Ledger reconciled <Mono>{Math.round(hedge.ledgerAgeSeconds)}s</Mono> ago · {hedge.blocksToday} block{hedge.blocksToday === 1 ? '' : 's'} today</> : 'No ledger status from the engine'}
+      subtitle={hedge ? <>{hedge.ledgerAgeSeconds == null ? 'Ledger never reconciled' : <>Ledger reconciled <Mono>{Math.round(hedge.ledgerAgeSeconds)}s</Mono> ago</>} · {hedge.blocksToday} block{hedge.blocksToday === 1 ? '' : 's'} today</> : 'No ledger status from the engine'}
       tone={light === 'red' ? 'danger' : light === 'amber' ? 'warn' : undefined}
       className="fl-hedge"
       labelledBy="fl-hedge-heading"
@@ -134,7 +134,7 @@ export default function HedgeInterlockPanel({ hedge, events, accounts, now, cont
       ) : null}
       {hedge?.stale && !hedge.detected && (
         <Notice tone="warn">
-          Ledger stale: last reconcile {Math.round(hedge.ledgerAgeSeconds)} s ago (limit {2 * settings.reconcileSeconds} s). Entries are
+          Ledger stale: {hedge.ledgerAgeSeconds == null ? 'never reconciled' : <>last reconcile {Math.round(hedge.ledgerAgeSeconds)} s ago</>} (limit {2 * settings.reconcileSeconds} s). Entries are
           blocked until the next successful reconcile; exits are never blocked.
         </Notice>
       )}

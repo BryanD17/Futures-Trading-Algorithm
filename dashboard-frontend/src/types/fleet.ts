@@ -97,7 +97,8 @@ export interface HedgeLedgerPosition {
 }
 
 export interface HedgeStatus {
-  ledgerAgeSeconds: number;
+  /** Seconds since the last fleet-wide reconcile; null before the first one (the engine sends null, never a made-up number). */
+  ledgerAgeSeconds: number | null;
   stale: boolean;
   detected: boolean;
   pausedForHedge: boolean;
