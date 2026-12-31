@@ -83,6 +83,19 @@ export function toFleetError(err: unknown): FleetApiError {
   return new FleetApiError(0, msg, undefined)
 }
 
+/**
+ * The Java controllers wrap list endpoints ({changes: [...]}, {events: [...]}) while the
+ * mock server and the spec's TS types use bare arrays. Accept both, never crash on either.
+ */
+export function asList<T>(data: unknown, key: string): T[] {
+  if (Array.isArray(data)) return data as T[]
+  if (data && typeof data === 'object') {
+    const inner = (data as Record<string, unknown>)[key]
+    if (Array.isArray(inner)) return inner as T[]
+  }
+  return []
+}
+
 async function run<T>(call: () => Promise<{ data: T }>): Promise<T> {
   try {
     const res = await call()
@@ -95,7 +108,7 @@ async function run<T>(call: () => Promise<{ data: T }>): Promise<T> {
 export const FleetApi = {
   // ---- accounts -----------------------------------------------------------
   getAccounts(): Promise<AccountView[]> {
-    return run(() => api.get<AccountView[]>('/accounts'))
+    return run(() => api.get<unknown>('/accounts')).then((d) => asList<AccountView>(d, 'accounts'))
   },
 
   getAccount(key: string): Promise<AccountView> {
@@ -137,7 +150,7 @@ export const FleetApi = {
   },
 
   getHedgeEvents(limit = 50): Promise<HedgeEvent[]> {
-    return run(() => api.get<HedgeEvent[]>('/hedge/events', { params: { limit } }))
+    return run(() => api.get<unknown>('/hedge/events', { params: { limit } })).then((d) => asList<HedgeEvent>(d, 'events'))
   },
 
   acknowledgeHedge(): Promise<HedgeStatus> {
@@ -146,12 +159,12 @@ export const FleetApi = {
 
   // ---- change log ---------------------------------------------------------
   getChanges(limit = 50): Promise<ChangeLogEntry[]> {
-    return run(() => api.get<ChangeLogEntry[]>('/changes', { params: { limit } }))
+    return run(() => api.get<unknown>('/changes', { params: { limit } })).then((d) => asList<ChangeLogEntry>(d, 'changes'))
   },
 
   // ---- strategy tiles (optional feed, see types/fleet.ts) -----------------
   getStrategiesToday(): Promise<StrategyDay[]> {
-    return run(() => api.get<StrategyDay[]>('/strategies/today'))
+    return run(() => api.get<unknown>('/strategies/today')).then((d) => asList<StrategyDay>(d, 'strategies'))
   },
 
   // ---- engine-wide, existing endpoints -----------------------------------

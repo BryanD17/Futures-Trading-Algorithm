@@ -132,7 +132,10 @@ public final class AccountRegistry {
                     StrategyKind.parse("live.strategy", config.getString("live.strategy", "V7")),
                     PhaseTracker.Phase.parse("account.phase", config.getString("account.phase", "EVAL")),
                     PayoutPath.STANDARD,
-                    AccountClass.parse("accounts.A.class", config.getString("accounts.A.class", "PRACTICE")),
+                    // Single-account fallback: unless accounts.A.class is set, read the class off the API name
+                    // (PRAC = practice, 50KTC = Combine, EXPRESS/XFA = funded) so the dashboard labels it right.
+                    AccountClass.parse("accounts.A.class", config.getString("accounts.A.class",
+                            id.isBlank() ? "PRACTICE" : AccountClass.ofApiName(id).name())),
                     true, false));
         }
         AccountRuntimeState state = AccountRuntimeState.load(stateDir.resolve(AccountRuntimeState.FILE_NAME));
