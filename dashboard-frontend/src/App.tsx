@@ -1,21 +1,14 @@
 import { useState, useEffect } from 'react'
 import './App.css'
-import Overview from './components/Overview'
 import Positions from './components/Positions'
 import Trades from './components/Trades'
 import Risk from './components/Risk'
 import Journal from './components/Journal'
 import Controls from './components/Controls'
-import PhaseTracker from './components/PhaseTracker'
-import PassProbabilityGauge from './components/PassProbabilityGauge'
-import EquityFanChart from './components/EquityFanChart'
-import SimulatorView from './components/SimulatorView'
-import ChallengeEconomicsPanel from './components/ChallengeEconomicsPanel'
 import SetupPanel from './components/SetupPanel'
 import BotChart from './components/BotChart'
 import FleetView from './components/fleet/FleetView'
 import { StatusService } from './services/api'
-import { FleetApi } from './services/fleetApi'
 
 /** The real mode, from GET /api/status. */
 function bannerText(status: any): string {
@@ -31,41 +24,10 @@ function bannerText(status: any): string {
     : 'Research mode — Topstep LIVE is off (live.enabled=false)'
 }
 
-/**
- * V8: the Accounts (fleet) view is the landing view when the engine runs more
- * than one account; with one account the existing Overview stays the landing
- * view and Fleet is a tab. Decided once at mount from GET /api/accounts; an
- * unreachable or pre-V8 backend keeps today's behaviour.
- */
-function useLandingTab(setActiveTab: (tab: string) => void): boolean {
-  const [decided, setDecided] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    // Bound the wait so a hung backend never blanks the page: after 2.5 s the
-    // Overview renders and the fleet answer, if it ever comes, is ignored.
-    const deadline = window.setTimeout(() => setDecided(true), 2500)
-    FleetApi.getAccounts()
-      .then(accounts => {
-        if (!cancelled && Array.isArray(accounts) && accounts.length > 1) setActiveTab('fleet')
-      })
-      .catch(() => {
-        /* single-account or pre-V8 backend: Overview stays the landing view */
-      })
-      .finally(() => {
-        if (!cancelled) setDecided(true)
-      })
-    return () => {
-      cancelled = true
-      window.clearTimeout(deadline)
-    }
-  }, [setActiveTab])
-  return decided
-}
-
 function App() {
-  const [activeTab, setActiveTab] = useState('overview')
+  // V8: the fleet view is the home screen in every mode; the engine controls sit on it.
+  const [activeTab, setActiveTab] = useState('fleet')
   const [status, setStatus] = useState<any>(null)
-  const landingDecided = useLandingTab(setActiveTab)
 
   useEffect(() => {
     // An unreachable engine must not keep showing its last known mode.
@@ -91,7 +53,7 @@ function App() {
   return (
     <div className="app">
       <header className="header">
-        <h1>Topstep Trading Dashboard</h1>
+        <h1>LucidICT · Fleet desk</h1>
         {status && status.mode && (
           <div className="status-badge">
             <span className={`status-indicator ${status.mode.toLowerCase()}`}></span>
@@ -109,13 +71,7 @@ function App() {
           className={activeTab === 'fleet' ? 'active' : ''}
           onClick={() => setActiveTab('fleet')}
         >
-          Accounts
-        </button>
-        <button
-          className={activeTab === 'overview' ? 'active' : ''}
-          onClick={() => setActiveTab('overview')}
-        >
-          Overview
+          Fleet
         </button>
         <button
           className={activeTab === 'setup' ? 'active' : ''}
@@ -153,34 +109,13 @@ function App() {
         >
           Journal
         </button>
-        <button
-          className={activeTab === 'simulator' ? 'active' : ''}
-          onClick={() => setActiveTab('simulator')}
-        >
-          Simulator
-        </button>
-        <button
-          className={activeTab === 'economics' ? 'active' : ''}
-          onClick={() => setActiveTab('economics')}
-        >
-          Economics
-        </button>
       </nav>
 
       <main className="content">
-        {!landingDecided ? null : activeTab === 'fleet' ? (
-          <FleetView />
-        ) : (
+        {activeTab === 'fleet' && (
           <>
             <Controls />
-            <PhaseTracker />
-            <PassProbabilityGauge />
-          </>
-        )}
-        {landingDecided && activeTab === 'overview' && (
-          <>
-            <EquityFanChart />
-            <Overview />
+            <FleetView />
           </>
         )}
         {activeTab === 'setup' && <SetupPanel />}
@@ -189,8 +124,6 @@ function App() {
         {activeTab === 'trades' && <Trades />}
         {activeTab === 'risk' && <Risk />}
         {activeTab === 'journal' && <Journal />}
-        {activeTab === 'simulator' && <SimulatorView />}
-        {activeTab === 'economics' && <ChallengeEconomicsPanel />}
       </main>
     </div>
   )
