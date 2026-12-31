@@ -90,7 +90,7 @@ export default function HedgeInterlockPanel({ hedge, events, accounts, now, cont
     }
   }
 
-  const sorted = useMemo(() => [...events].sort((x, y) => Date.parse(y.at) - Date.parse(x.at)), [events])
+  const sorted = useMemo(() => (Array.isArray(events) ? [...events] : []).sort((x, y) => Date.parse(y.at) - Date.parse(x.at)), [events])
 
   return (
     <Panel

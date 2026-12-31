@@ -75,6 +75,9 @@ class AccountRegistryTest {
         assertThat(load(config("live.strategy", "MOMENTUM")).get("A").strategy()).isEqualTo(StrategyKind.MM);
         // topstep.accountId wins over the credentials fallback
         assertThat(load(config("topstep.accountId", "PRAC-SYSPROP")).get("A").id()).isEqualTo("PRAC-SYSPROP");
+        // the class follows the API name unless accounts.A.class says otherwise (a Combine is not labelled PRACTICE)
+        assertThat(load(config("topstep.accountId", "50KTC-SKU-V2-1-2")).get("A").accountClass()).isEqualTo(AccountClass.COMBINE);
+        assertThat(load(config("topstep.accountId", "50KTC-SKU-V2-1-2", "accounts.A.class", "PRACTICE")).get("A").accountClass()).isEqualTo(AccountClass.PRACTICE);
         // nothing was written: an unchanged single-account setup leaves no accounts.json behind
         assertThat(Files.exists(dir.resolve("accounts.json"))).isFalse();
     }

@@ -8,7 +8,7 @@ export interface ChangeLogProps {
 }
 
 function fields(entry: ChangeLogEntry): string[] {
-  return Array.from(new Set([...Object.keys(entry.before), ...Object.keys(entry.after)]))
+  return Array.from(new Set([...Object.keys(entry.before ?? {}), ...Object.keys(entry.after ?? {})]))
 }
 
 function show(v: unknown): string {
@@ -18,7 +18,7 @@ function show(v: unknown): string {
 
 /** Spec 7.7: ~/topstep-trading/account_changes.log via GET /api/changes. */
 export default function ChangeLog({ changes, now }: ChangeLogProps) {
-  const sorted = [...changes].sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
+  const sorted = (Array.isArray(changes) ? [...changes] : []).sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
   return (
     <Panel
       className="fl-changelog"
@@ -56,9 +56,9 @@ export default function ChangeLog({ changes, now }: ChangeLogProps) {
                       <ul className="fl-diff">
                         {fields(c).map((f) => (
                           <li key={f}>
-                            <span className="fl-muted">{f}:</span> <Mono>{show(c.before[f])}</Mono>
+                            <span className="fl-muted">{f}:</span> <Mono>{show((c.before ?? {})[f])}</Mono>
                             <span className="fl-muted"> → </span>
-                            <Mono><strong>{show(c.after[f])}</strong></Mono>
+                            <Mono><strong>{show((c.after ?? {})[f])}</strong></Mono>
                           </li>
                         ))}
                       </ul>
