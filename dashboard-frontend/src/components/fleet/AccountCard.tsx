@@ -109,7 +109,7 @@ export default function AccountCard({ account: a, now, controlsLocked, pausedFor
       }
       footer={
         <span className="fl-asof">
-          Gross of commissions · as of {clock(now)}
+          {a.syncedAt ? `After fees · matched with TopstepX ${ago(a.syncedAt, now)}` : 'Gross of commissions'} · as of {clock(now)}
           {a.lastDecision && <> · last decision {ago(a.lastDecision.at, now)}</>}
         </span>
       }
@@ -139,9 +139,14 @@ export default function AccountCard({ account: a, now, controlsLocked, pausedFor
         <KeyValue label="Room to MLL">
           <Mono className={`fl-tone-${a.roomToMll < 500 ? 'neg' : a.roomToMll < 1000 ? 'warn' : 'flat'}`}>{money(a.roomToMll)}</Mono>
         </KeyValue>
-        <KeyValue label="Today P&L" hint="Realised + open, gross">
+        <KeyValue label="Today P&L" hint={a.syncedAt ? 'Realised + open; your own trades count too' : 'Realised + open, gross'}>
           <Mono className={`fl-tone-${pnlTone(total)}`}>{money(total, { signed: true, cents: true })}</Mono>
           <span className="fl-muted fl-small"> ({money(a.todayPnl, { signed: true })} booked, {money(a.openPnl, { signed: true })} open)</span>
+          {typeof a.handToday === 'number' && (a.handTradesToday ?? 0) > 0 && (
+            <div className="fl-muted fl-small">
+              {money(a.handToday, { signed: true, cents: true })} by hand, {a.handTradesToday} {a.handTradesToday === 1 ? 'trade' : 'trades'}
+            </div>
+          )}
         </KeyValue>
         <KeyValue label="Room to loss limit">
           <Mono className={`fl-tone-${a.dayLossRoom !== null && a.dayLossRoom < 300 ? 'neg' : 'flat'}`}>

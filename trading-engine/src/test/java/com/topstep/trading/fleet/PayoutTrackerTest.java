@@ -146,4 +146,26 @@ class PayoutTrackerTest {
         assertThat(s.maxRequest()).isEqualTo(500);
         assertThat(s.mllFloor()).as("highest close so far $800, minus the $2,000 MLL").isEqualTo(-1200);
     }
+
+    @Test
+    @DisplayName("the broker's days fill the tracker, again and again without adding up, and raise the floor of finished days")
+    void brokerDays() {
+        PayoutTracker t = tracker(PayoutPath.STANDARD);
+        java.time.LocalDate dec31 = java.time.LocalDate.parse("2026-12-31"), jan4 = java.time.LocalDate.parse("2027-01-04");
+        java.util.Map<java.time.LocalDate, double[]> days = java.util.Map.of(dec31, new double[] {1530.20, 6}, jan4, new double[] {-100, 1});
+        PayoutTracker.Snapshot s = null;
+        for (int i = 0; i < 3; i++) {
+            t.syncDays(days, chicago("2027-01-04T10:00"));
+            s = t.snapshot(chicago("2027-01-04T10:00"), Double.NaN);
+        }
+        assertThat(s.tradedDays()).isEqualTo(2);
+        assertThat(s.winningDays()).isEqualTo(1);
+        assertThat(s.bestDay()).isEqualTo(1530.20);
+        assertThat(s.netSinceReset()).isCloseTo(1430.20, within(0.001));
+        assertThat(s.balance()).isCloseTo(51_430.20, within(0.001));
+        assertThat(s.mllFloor()).as("$51,530.20 at the end of Dec 31, minus $2,000").isCloseTo(49_530.20, within(0.001));
+        t.payoutTaken(500, chicago("2027-01-04T11:00"));
+        t.syncDays(days, chicago("2027-01-04T12:00"));
+        assertThat(t.snapshot(chicago("2027-01-04T12:00"), Double.NaN).tradedDays()).as("nothing from before the payout comes back").isZero();
+    }
 }

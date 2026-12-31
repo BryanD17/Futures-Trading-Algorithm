@@ -66,7 +66,7 @@ public final class PayoutTracker {
         }
     }
 
-    private static final String NOTE = "gross of commissions, like the rest of the engine; Topstep's numbers are net";
+    private static final String NOTE = "gross of commissions until TopstepX's own trades are read, net after that";
 
     private final String accountKey;
     private final Settings settings;
@@ -165,6 +165,29 @@ public final class PayoutTracker {
         d[0] += pnl;
         d[1] += 1;
         cumulative += pnl;
+        save();
+    }
+
+    /**
+     * The broker's own days (net $, closed trades) replace what is stored for them; days it does not name stay, and so
+     * does everything up to the last payout. Raises the floor for every day that is over.
+     */
+    public synchronized void syncDays(Map<LocalDate, double[]> broker, Instant now) {
+        roll(now);
+        LocalDate paid = lastPayoutAt == null ? LocalDate.MIN : TradingSessionCalendar.sessionDate(lastPayoutAt);
+        TreeMap<LocalDate, double[]> merged = new TreeMap<>(days);
+        broker.forEach((d, v) -> { if (d.isAfter(paid)) merged.put(d, v.clone()); });
+        double base = cumulative;
+        for (double[] v : days.values()) base -= v[0];
+        double running = settings.startingBalance() + base;
+        for (Map.Entry<LocalDate, double[]> e : merged.entrySet()) {
+            running += e.getValue()[0];
+            if (e.getKey().isBefore(day)) highestEod = Math.max(highestEod, running);
+        }
+        if (!mllLocked && highestEod - settings.maxLossLimit() >= settings.startingBalance()) mllLocked = true;
+        days.clear();
+        days.putAll(merged);
+        cumulative = running - settings.startingBalance();
         save();
     }
 

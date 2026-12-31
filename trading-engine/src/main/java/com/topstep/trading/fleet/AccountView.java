@@ -14,7 +14,7 @@ public record AccountView(String key, String id, String displayName, StrategyKin
                           PayoutPath path, AccountClass accountClass, boolean enabled, boolean paused, double balance, double phaseProfit,
                           double todayPnl, double openPnl, double mllFloor, double roomToMll, Double dayLossRoom, Double dayWinRoom,
                           PositionView position, int workingOrders, Status status, PayoutTracker.Snapshot payout, Decision lastDecision,
-                          Instant computedAt) {
+                          Instant computedAt, Double handToday, int handTradesToday, Instant syncedAt) {
 
     public enum Status { TRADING, FLAT, DAY_ENDED_WIN, DAY_ENDED_LOSS, PHASE_DONE, BLOWN, PAUSED, DISABLED }
 
@@ -78,7 +78,10 @@ public record AccountView(String key, String id, String displayName, StrategyKin
         m.put("payout", p);
         m.put("lastDecision", lastDecision == null ? null : lastDecision.toApiMap());
         m.put("computedAt", computedAt.toString());
-        m.put("gross", true);
+        m.put("gross", syncedAt == null);
+        m.put("handToday", handToday);
+        m.put("handTradesToday", handTradesToday);
+        m.put("syncedAt", syncedAt == null ? null : syncedAt.toString());
         return m;
     }
 

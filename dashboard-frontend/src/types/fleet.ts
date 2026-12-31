@@ -67,6 +67,11 @@ export interface AccountView {
   status: AccountStatus;
   payout: PayoutState;
   lastDecision: { at: string; text: string } | null;
+  /** Net $ of today's trades made by hand; null or missing until the engine has read TopstepX's trades. */
+  handToday?: number | null;
+  handTradesToday?: number;
+  /** When the engine last took over TopstepX's own numbers (net of fees); null or missing before that. */
+  syncedAt?: string | null;
 }
 
 export type HedgeEventKind =

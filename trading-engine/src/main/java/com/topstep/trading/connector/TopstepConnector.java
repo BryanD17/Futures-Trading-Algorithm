@@ -2051,6 +2051,7 @@ public class TopstepConnector implements BracketBroker {
                     clientOrderId, responseBody);
             }
 
+            orderPlaced(serverId);
             logger.info("Order submitted successfully: {} (server-assigned={})", serverId, hasServerAssignedId);
 
             // CRITICAL: Track order in pendingOrders for fill status polling
@@ -2141,6 +2142,7 @@ public class TopstepConnector implements BracketBroker {
 
             String orderId = json.has("orderId") ? json.get("orderId").asText() :
                              (json.has("id") ? json.get("id").asText() : "unknown");
+            orderPlaced(orderId);
             logger.info("Stop order submitted successfully: {}", orderId);
 
             // CRITICAL: Track stop order in pendingOrders for fill status polling
@@ -2228,6 +2230,7 @@ public class TopstepConnector implements BracketBroker {
 
             String orderId = json.has("orderId") ? json.get("orderId").asText() :
                              (json.has("id") ? json.get("id").asText() : "unknown");
+            orderPlaced(orderId);
             logger.info("Take profit order submitted successfully: {}", orderId);
 
             // CRITICAL: Track take profit order in pendingOrders for fill status polling
@@ -2645,8 +2648,70 @@ public class TopstepConnector implements BracketBroker {
         }
     }
 
+    private volatile java.util.function.Consumer<String> orderPlacedListener = id -> { };
+
+    @Override
+    public void setOrderPlacedListener(java.util.function.Consumer<String> listener) { this.orderPlacedListener = listener; }
+
+    /** The order is at the broker already: nothing in here may look like a failed order. */
+    private void orderPlaced(String orderId) {
+        try {
+            orderPlacedListener.accept(orderId);
+        } catch (RuntimeException e) {
+            logger.error("order-placed listener failed for {}", orderId, e);
+        }
+    }
+
+    /**
+     * Balance and executions of this account. The balance is read before and after the executions and no position may be
+     * open at either end; otherwise a fill may be in one of them and not in the other, and the result is unsettled.
+     * Reads only, so it also works while TopstepX has the account locked.
+     */
+    @Override
+    public AccountBooks fetchAccountBooks(Instant since) throws Exception {
+        AccountSummary before = ownSummary();
+        if (!parseOpenPositions(postAccountQuery("/Position/searchOpen", before.id())).isEmpty()) return AccountBooks.unsettled(before.name());
+        java.util.List<AccountBooks.Execution> executions = parseExecutions(postJson("/Trade/search",
+            Map.of("accountId", Integer.parseInt(before.id()), "startTimestamp", since.toString())));
+        AccountSummary after = ownSummary();
+        boolean settled = Double.compare(before.balance(), after.balance()) == 0
+            && parseOpenPositions(postAccountQuery("/Position/searchOpen", before.id())).isEmpty();
+        return settled ? new AccountBooks(after.name(), after.balance(), executions, true) : AccountBooks.unsettled(after.name());
+    }
+
+    private AccountSummary ownSummary() throws Exception {
+        for (AccountSummary a : searchAccounts()) {
+            if (a.id().equals(accountId) || a.name().equals(accountId)) return a;
+        }
+        throw new IOException("Configured account not found among the active accounts");
+    }
+
+    /** Voided legs are dropped. A leg without a readable time, or an answer without a list, is an error and not a zero. */
+    static java.util.List<AccountBooks.Execution> parseExecutions(JsonNode json) throws IOException {
+        JsonNode arr = json.path("trades");
+        if (!arr.isArray()) throw new IOException("/Trade/search returned no trade list");
+        java.util.List<AccountBooks.Execution> out = new java.util.ArrayList<>();
+        for (JsonNode t : arr) {
+            if (t.path("voided").asBoolean(false)) continue;
+            Instant at;
+            try {
+                at = java.time.OffsetDateTime.parse(t.path("creationTimestamp").asText("")).toInstant();
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new IOException("/Trade/search: trade " + t.path("id").asText("?") + " has no readable time", e);
+            }
+            out.add(new AccountBooks.Execution(t.path("id").asText(""), t.path("orderId").asText(""), at,
+                t.hasNonNull("profitAndLoss") ? t.get("profitAndLoss").asDouble() : null,
+                Math.abs(t.path("fees").asDouble(0)) + Math.abs(t.path("commissions").asDouble(0))));
+        }
+        return out;
+    }
+
     private JsonNode postAccountQuery(String path, String numericAccountId) throws Exception {
-        String body = objectMapper.writeValueAsString(Map.of("accountId", Integer.parseInt(numericAccountId)));
+        return postJson(path, Map.of("accountId", Integer.parseInt(numericAccountId)));
+    }
+
+    private JsonNode postJson(String path, Map<String, Object> payload) throws Exception {
+        String body = objectMapper.writeValueAsString(payload);
         Request request = new Request.Builder()
             .url(apiUrl + path)
             .header("Authorization", "Bearer " + token())

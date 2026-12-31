@@ -73,6 +73,15 @@ public interface TradingConnector {
     double getAccountBalance() throws Exception;
 
     /**
+     * The account as the broker has it: balance and every execution since {@code since}, the owner's included.
+     * Null when this venue cannot tell. Read only.
+     */
+    default AccountBooks fetchAccountBooks(java.time.Instant since) throws Exception { return null; }
+
+    /** Hears the broker's id of every order this connector places. */
+    default void setOrderPlacedListener(java.util.function.Consumer<String> listener) {}
+
+    /**
      * Get the name of this connector.
      */
     String getName();

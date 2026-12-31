@@ -144,6 +144,8 @@ public class LiveEngineRunner {
     // Balance sync interval (sync with Topstep every 5 minutes)
     // This ensures local state stays aligned with actual account balance
     private static final long BALANCE_SYNC_INTERVAL_MINUTES = 5;
+    /** The broker's books of a COMBINED account: how often, how long after an own fill, and how far back the first time. */
+    private static final long BOOKS_SYNC_SECONDS = 60, BOOKS_SETTLE_SECONDS = 30, BOOKS_FIRST_DAYS = 30;
 
     private final TradingConnector connector;
     private final AccountState accountState;
@@ -357,6 +359,10 @@ public class LiveEngineRunner {
 
         // Initialize trading components
         this.connector = injected != null ? injected : createConnector();
+        this.booksNeeded = combined != null && connector instanceof TopstepConnector;
+        this.ownOrders = new com.topstep.trading.execution.OwnOrders(orderStore.resolveSibling(
+                fleetAccount == null ? "bot-orders.txt" : "bot-orders." + fleetAccount.key() + ".txt"));
+        connector.setOrderPlacedListener(ownOrders::add);
         this.executionEngine = new ExecutionEngine(accountState);
         this.executionEngine.setSimulationEnabled(false); // live mode relies on broker fills only
         this.riskEngine = new PropFirmRiskEngine();
@@ -719,6 +725,7 @@ public class LiveEngineRunner {
                             + " — periodic reconciliation will retry");
                 }
                 if (combined != null) resumeCombined();
+                syncAccountBooks();
                 syncFollower();
             }
 
@@ -861,6 +868,7 @@ public class LiveEngineRunner {
                 this::syncAccountBalance,
                 BALANCE_SYNC_INTERVAL_MINUTES, BALANCE_SYNC_INTERVAL_MINUTES, TimeUnit.MINUTES
             );
+            if (combined != null) scheduler.scheduleWithFixedDelay(this::syncAccountBooks, BOOKS_SYNC_SECONDS, BOOKS_SYNC_SECONDS, TimeUnit.SECONDS);
             System.out.println("✓ Account balance sync scheduled (every " + BALANCE_SYNC_INTERVAL_MINUTES + " minutes)");
 
             running.set(true);
@@ -1246,6 +1254,61 @@ public class LiveEngineRunner {
         combinedResumed = true;
     }
 
+    /** Orders this program sent, so that a trade made by hand can be told from its own. */
+    private final com.topstep.trading.execution.OwnOrders ownOrders;
+    /** The connector can read the broker's books: then no entry before they were read once. */
+    private final boolean booksNeeded;
+    private volatile boolean booksRead;
+
+    /**
+     * What the account really made replaces what the engine booked: the owner's own trades and all fees count for the day
+     * limits and for what is left to the phase target. Only while the account is flat; a failed read changes nothing and
+     * is repeated a minute later.
+     */
+    void syncAccountBooks() {
+        if (combined == null || !combinedResumed || openTrade() != null || unbookedCloses.get() > 0) return;
+        try {
+            Instant now = clock.instant();
+            com.topstep.trading.risk.PhaseTracker tracker = combined.tracker();
+            var point = tracker.syncPoint(now);
+            if (now.isBefore(point.lastBooked().plusSeconds(BOOKS_SETTLE_SECONDS))) return;   // the broker's books may lag behind the fill
+            var books = readBooks(point, now);
+            if (books == null || !books.settled()) return;
+
+            var start = com.topstep.trading.connector.AccountBooks.combineStart(books.accountName());
+            Double phaseNet = null;
+            if (start.isPresent() && combined.settings().phase() == com.topstep.trading.risk.CombinedLimits.Phase.EVAL) {
+                if (!(books.balance() > 0)) throw new IllegalStateException("no usable balance for the account: " + books.balance());
+                phaseNet = books.balance() - start.getAsDouble();
+            }
+            var hand = books.sum(point.dayStart(), id -> !ownOrders.contains(id));
+            Map<java.time.LocalDate, double[]> days = new java.util.TreeMap<>();
+            books.days().forEach((d, v) -> days.put(d, new double[] {v.net(), v.closes()}));
+            var sync = new com.topstep.trading.risk.PhaseTracker.BrokerSync(phaseNet, books.netSince(point.since()), books.netSince(point.dayStart()),
+                    hand.net(), hand.closes(), days, now);
+            if (openTrade() != null || !tracker.reconcile(point, sync, clock.instant())) return;
+            booksRead = true;
+            if (Double.isFinite(books.balance())) accountState.setCurrentBalance(books.balance());
+        } catch (Exception e) {
+            com.topstep.trading.event.EngineTelemetry.error("LiveEngineRunner.syncAccountBooks", e);
+            System.err.println("[ACCOUNT] TopstepX's trades could not be read: " + e.getMessage()
+                    + (booksRead ? " (the last numbers stay)" : " (no entries until they are)"));
+        }
+    }
+
+    /** The first time a month, so that the dashboard has the earlier days; a venue that refuses the range still gives today. */
+    private com.topstep.trading.connector.AccountBooks readBooks(com.topstep.trading.risk.PhaseTracker.SyncPoint point, Instant now) throws Exception {
+        if (!booksRead) {
+            Instant month = now.minus(java.time.Duration.ofDays(BOOKS_FIRST_DAYS));
+            try {
+                return connector.fetchAccountBooks(month.isBefore(point.since()) ? month : point.since());
+            } catch (java.io.IOException e) {
+                System.err.println("[ACCOUNT] the last " + BOOKS_FIRST_DAYS + " days could not be read (" + e.getMessage() + "): trying the current day");
+            }
+        }
+        return connector.fetchAccountBooks(point.since());
+    }
+
     /** False for an observe-only position: the owner's own trade. */
     private boolean isManaged(String symbol) {
         BracketOrderManager.BracketOrder b = bracketManager.getBracket(symbol);
@@ -1274,6 +1337,7 @@ public class LiveEngineRunner {
      */
     private StrategySignalEvent admitCombined(StrategySignalEvent signal) {
         String why = combinedResumed ? combined.check(clock.instant(), 0, 0) : "the broker's positions are not known yet";
+        if (why == null && booksNeeded && !booksRead) why = "TopstepX's own profit of this account is not read yet";
         if (why != null) return refuseCombined(signal, "DAY_LIMIT", why, true);
 
         why = openTrade();
