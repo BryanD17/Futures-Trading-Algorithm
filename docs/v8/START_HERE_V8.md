@@ -95,7 +95,8 @@ both accounts are `MM` (model 1's V7 stack runs on one account per engine), an i
 
 **Account cards** (one per account): strategy badge with LIVE/SHADOW, phase and path, balance, phase progress to $3,000,
 MLL floor and room, today's P&L with the room to the day's limits, the open position, working orders, status, the last
-decision line. Everything is gross of commissions and shows when it was computed.
+decision line. An MM account is matched with TopstepX every minute while flat: profit after fees, your own trades included
+("by hand" under today's P&L). Until then, and on TSS, numbers are gross of commissions.
 
 | Control | What it does |
 |---|---|
@@ -145,7 +146,8 @@ Then look at TopstepX, both accounts: no position and no working orders. Closing
 
 - **Do not trade MNQ by hand on either account while the engine runs.** On a third account the engine notices within
   30 seconds, closes its own opposing side and pauses every entry until you acknowledge; on A or B it treats the position as
-  its own.
+  its own. What you made by hand while the engine was off, or closed since, counts for MM's limits and its way to $3,000
+  (docs/v7/MODEL1.md, "Trades you make by hand").
 - The interlock blocks entries when its view of your accounts is older than 60 seconds (two missed reads): fail closed. Exits
   are never blocked.
 - One login, one market-data poll: the TSS account's engine reads the same candles as model 1's. If window 1 says

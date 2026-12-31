@@ -71,12 +71,26 @@ day stays ended, and the result of the day and of the phase go on where they wer
 
 - **File missing or damaged**: it warns, keeps a damaged file as `combined.state.bad`, and starts at $0. An ended day is then open again.
 - **A trade or order was open when the program died and is gone at the next start**: it cannot know the result. It says
-  `UNKNOWN RESULT` and does not trade until the next trading day. Compare with TopstepX, stop the engine, and correct the number after
-  `phaseProfit=` in the file.
-- Only trades of this program are counted. Do not trade the account by hand while it runs.
+  `UNKNOWN RESULT` and does not trade until the next trading day. The profit itself is corrected from TopstepX (next section).
 - The kill switch and the maximum loss measurement are not saved; they start again with the program.
 
 With `live.strategy=MOMENTUM` the day (profit stop and profit lock) is saved the same way, in `~/topstep-trading/momentum.state`.
+
+## Trades you make by hand
+
+At the start, and every minute while the account is flat, the program reads the balance and all trades of the account from TopstepX.
+Those numbers replace its own: **after fees, and with your own trades in them**. So a profit you made by hand shortens the way to the
+$3,000, a loss lengthens it, and both count for the day limits (+$1,550 / -$1,000).
+
+- **Combine in `EVAL`**: phase profit = balance minus the starting balance. Nothing has to be typed in, whenever you traded.
+- **Practice and funded accounts**: the balance does not tell the phase profit, so it adds up the trades since the last read. Trades from
+  before the program's first day are not in it. To correct it by hand, stop the engine, set `phaseProfit=` and delete the lines
+  `anchorAt=` and `anchorProfit=`.
+- It sends no entry before the first successful read. A later read that fails keeps the last numbers.
+- An evaluation counts as passed on profit after fees; the last trade aims $25 higher for that.
+- "By hand" on the dashboard is every closing order this program did not send (its own are listed in `bot-orders.txt`).
+- **Do not have a trade of your own open while it runs.** Open profit or loss of yours is not counted until you are flat. A position of up
+  to 5 contracts looks like one of its own: it puts a stop on it and may close it. A larger one is left alone and blocks new entries.
 
 ## What you see at the start
 

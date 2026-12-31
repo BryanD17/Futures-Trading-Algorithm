@@ -211,6 +211,7 @@ public final class Fleet {
         PhaseTracker tracker = f == null ? null : f.phaseTracker();
         PhaseTracker.Snapshot ps = tracker == null ? null : tracker.snapshot(now);
         double balance = f == null ? Double.NaN : f.balance();
+        if (ps != null && ps.sync() != null) payout(key).syncDays(ps.sync().days(), now);
         PayoutTracker.Snapshot pay = payout(key).snapshot(now, balance);
         if (Double.isNaN(balance)) balance = pay.balance();
         double todayPnl = ps != null ? ps.dayPnl() : f == null ? 0 : f.todayPnl();
@@ -238,7 +239,8 @@ public final class Fleet {
         return new AccountView(a.key(), a.id(), displayName(a), a.strategy(), mode, a.phase(), a.path(), a.accountClass(), a.enabled(), a.paused(),
                 balance, ps == null ? 0 : ps.phaseProfit(), todayPnl, openPnl, pay.mllFloor(), roomToMll,
                 ps == null ? null : ps.dayLossRoom(), ps == null ? null : ps.dayWinRoom(),
-                pos, working, status, pay, f == null ? null : f.lastDecision(), now);
+                pos, working, status, pay, f == null ? null : f.lastDecision(), now,
+                ps == null ? null : ps.handToday(), ps == null ? 0 : ps.handTradesToday(), ps == null || ps.sync() == null ? null : ps.sync().at());
     }
 
     private String displayName(AccountConfig a) {

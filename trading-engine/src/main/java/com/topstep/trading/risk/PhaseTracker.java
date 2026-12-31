@@ -18,7 +18,8 @@ import java.util.function.Consumer;
  * (MM, TSS) shares it. Decides and remembers; it sends nothing. The caller closes and cancels when {@link #blocked}
  * gives a reason.
  *
- * <p>All dollars are before fees, because the engine does not book fees. The day rolls at 17:00 Chicago time. Every
+ * <p>The engine books its own trades before fees. {@link #reconcile} then replaces both the day and the phase profit with
+ * what the broker has: net of fees and with the trades the owner made by hand. The day rolls at 17:00 Chicago time. Every
  * booking is written to disk at once, so a restart neither re-opens an ended day nor forgets the phase profit.
  *
  * <p>State files are per account: {@link #stateFile(Path, String, String)} gives {@code combined.A.state},
@@ -37,6 +38,8 @@ public final class PhaseTracker {
     }
 
     private static final double EPS = 1e-6;
+    /** An evaluation passes on net profit: the open trade aims this much higher, for its own closing costs. */
+    static final double COST_CUSHION = 25;
 
     /**
      * @param maxDailyWin  $ of the phase's daily win cap; infinite when only the phase target caps a day
@@ -91,6 +94,15 @@ public final class PhaseTracker {
     private String owner;
     /** An order or a trade is open, or its result is not booked yet. */
     private boolean exposed;
+    /** The phase profit was {@link #anchorProfit} at this time, by the broker's books; null before the first {@link #reconcile}. */
+    private Instant anchorAt;
+    private double anchorProfit;
+
+    // ── not saved ──
+    /** Grows with everything the engine books or opens. */
+    private long revision;
+    private Instant lastBooked = Instant.EPOCH;
+    private BrokerSync lastSync;
 
     /**
      * @param label    log prefix, e.g. {@code COMBINED} or {@code TSS B}
@@ -132,6 +144,10 @@ public final class PhaseTracker {
             phaseProfit = profit;
             finished = isFinished;
             ended = m.getOrDefault("ended", "");
+            if (!m.getOrDefault("anchorAt", "").isEmpty()) {
+                anchorProfit = DayStateFile.number(m, "anchorProfit");
+                anchorAt = Instant.parse(m.get("anchorAt"));
+            }
         } catch (RuntimeException e) {   // DateTimeParseException is not an IllegalArgumentException
             file.discard(e.getMessage());
         }
@@ -147,6 +163,10 @@ public final class PhaseTracker {
         m.put("ended", ended);
         m.put("owner", owner == null ? "" : owner);
         m.put("exposed", String.valueOf(exposed));
+        if (anchorAt != null) {
+            m.put("anchorAt", anchorAt.toString());
+            m.put("anchorProfit", String.valueOf(anchorProfit));
+        }
         file.save(m);
     }
 
@@ -166,7 +186,8 @@ public final class PhaseTracker {
     /** $ at which today ends as a win: the phase's cap, or less when the phase target is closer. */
     public synchronized double winLimit(Instant now) {
         roll(now);
-        return Math.min(limits.maxDailyWin(), limits.phaseTarget() - (phaseProfit - dayPnl));
+        double cushion = anchorAt != null && limits.phase() == Phase.EVAL ? COST_CUSHION : 0;
+        return Math.min(limits.maxDailyWin(), limits.phaseTarget() + cushion - (phaseProfit - dayPnl));
     }
 
     private void roll(Instant now) {
@@ -185,13 +206,72 @@ public final class PhaseTracker {
         roll(now);
         dayPnl += pnl;
         phaseProfit += pnl;
-        if (!finished && phaseProfit >= limits.phaseTarget() - EPS) {
-            finished = true;
-            log("!".repeat(60));
-            log(finishedText());
-            log("!".repeat(60));
-        }
+        revision++;
+        lastBooked = now;
+        finishAtTarget();
         save();
+    }
+
+    private void finishAtTarget() {
+        if (finished || phaseProfit < limits.phaseTarget() - EPS) return;
+        finished = true;
+        log("!".repeat(60));
+        log(finishedText());
+        log("!".repeat(60));
+    }
+
+    // ── the broker's books ──────────────────────────────────────────────
+
+    /** Where the phase stood when a read of the broker's books began. */
+    public record SyncPoint(long revision, LocalDate day, Instant dayStart, Instant since, Instant lastBooked) {}
+
+    /**
+     * What the broker's books say, all net of fees.
+     *
+     * @param phaseNet  profit of the whole phase when the balance gives it (a Combine: balance minus its start), else null
+     * @param sinceNet  everything executed since {@link SyncPoint#since}
+     * @param dayNet    everything executed today
+     * @param handNet   the part of {@code dayNet} the owner made by hand, {@code handTrades} its closed trades
+     * @param days      net $ and closed trades by trading day, as far back as was read
+     */
+    public record BrokerSync(Double phaseNet, double sinceNet, double dayNet, double handNet, int handTrades,
+                             Map<LocalDate, double[]> days, Instant at) {}
+
+    public synchronized SyncPoint syncPoint(Instant now) {
+        roll(now);
+        Instant dayStart = TradingSessionCalendar.d1BucketStart(now);
+        return new SyncPoint(revision, day, dayStart, anchorAt == null ? dayStart : anchorAt, lastBooked);
+    }
+
+    /**
+     * The broker's numbers replace the engine's. Only while the account is flat, with books read after {@code point}.
+     * An ended day stays ended. A passed EVALUATION goes on when the account turns out to be below the target after all
+     * (fees, or a loss made by hand); a FUNDED hand-off is never taken back, because the owner trades there from then on.
+     *
+     * @return false when the engine booked or opened something since {@code point}: nothing was changed, read again
+     */
+    public synchronized boolean reconcile(SyncPoint point, BrokerSync s, Instant now) {
+        roll(now);
+        if (point.revision() != revision || !point.day().equals(day)) return false;
+        double before = phaseProfit, dayBefore = dayPnl;
+        double base = anchorAt == null ? phaseProfit - dayPnl : anchorProfit;
+        phaseProfit = s.phaseNet() != null ? s.phaseNet() : base + s.sinceNet();
+        dayPnl = s.dayNet();
+        anchorAt = point.dayStart();
+        anchorProfit = phaseProfit - dayPnl;
+        if (Math.abs(phaseProfit - before) >= 0.005 || Math.abs(dayPnl - dayBefore) >= 0.005) {
+            log(String.format(Locale.ROOT, "TopstepX has the account at %s in this phase and %s today, after fees (the engine had %s and %s). "
+                            + "By hand today: %s in %d trade(s). Still to go: $%.2f", usd(phaseProfit), usd(dayPnl), usd(before), usd(dayBefore),
+                    usd(s.handNet()), s.handTrades(), Math.max(0, limits.phaseTarget() - phaseProfit)));
+        }
+        if (finished && limits.phase() == Phase.EVAL && phaseProfit < limits.phaseTarget() - EPS) {
+            finished = false;
+            log("the evaluation is not passed yet: " + usd(phaseProfit) + " after fees");
+        }
+        finishAtTarget();
+        lastSync = s;
+        save();
+        return true;
     }
 
     /**
@@ -245,6 +325,7 @@ public final class PhaseTracker {
     public synchronized void opening(String strategy) {
         owner = strategy;
         exposed = true;
+        revision++;
         save();
     }
 
@@ -281,14 +362,18 @@ public final class PhaseTracker {
 
     private void warnUnknown(String what) {
         log("WARNING: " + what + ". Its result is not in the phase profit of " + usd(phaseProfit)
-                + ". Stop the engine, compare with TopstepX and correct phaseProfit in " + file.path());
+                + " until the account is flat and TopstepX's own numbers are read. Without that, stop the engine and correct phaseProfit in " + file.path());
     }
 
     // ── read-outs (dashboard) ───────────────────────────────────────────
 
     /** A point-in-time copy for the API; rolls the day first. */
     public record Snapshot(Phase phase, LocalDate day, double dayPnl, double phaseProfit, double phaseTarget, String ended,
-                           boolean finished, double winLimit, double maxDailyLoss, boolean exposed, String owner) {
+                           boolean finished, double winLimit, double maxDailyLoss, boolean exposed, String owner, BrokerSync sync) {
+        /** $ made by hand today; null while the broker's books of today are not read. */
+        public Double handToday() { return syncedToday() ? sync.handNet() : null; }
+        public int handTradesToday() { return syncedToday() ? sync.handTrades() : 0; }
+        private boolean syncedToday() { return sync != null && TradingSessionCalendar.sessionDate(sync.at()).equals(day); }
         /** $ the day may still lose before it ends. */
         public double dayLossRoom() { return Math.max(0, maxDailyLoss + dayPnl); }
         /** $ the day may still make before it ends; the phase target caps it. */
@@ -299,7 +384,7 @@ public final class PhaseTracker {
 
     public synchronized Snapshot snapshot(Instant now) {
         double win = winLimit(now);
-        return new Snapshot(limits.phase(), day, dayPnl, phaseProfit, limits.phaseTarget(), ended, finished, win, maxDailyLoss, exposed, owner);
+        return new Snapshot(limits.phase(), day, dayPnl, phaseProfit, limits.phaseTarget(), ended, finished, win, maxDailyLoss, exposed, owner, lastSync);
     }
 
     /** One line for a boot summary. */

@@ -44,6 +44,7 @@ public final class FakeTopstepX implements AutoCloseable {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         responses.put("/api/Account/search",
                 "{\"accounts\":[{\"id\":28042793,\"name\":\"PRAC-TEST\",\"canTrade\":true,\"simulated\":true}],\"success\":true}");
+        responses.put("/api/Trade/search", "{\"trades\":[],\"success\":true,\"errorCode\":0}");
         server.createContext("/", ex -> {
             String path = ex.getRequestURI().getPath();
             String reqBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);

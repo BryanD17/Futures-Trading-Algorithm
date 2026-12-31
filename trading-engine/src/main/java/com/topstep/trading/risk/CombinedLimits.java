@@ -15,7 +15,7 @@ import java.util.function.Consumer;
  * account is in its phase. Decides and remembers; it sends nothing. The caller closes and cancels when
  * {@link #blocked} gives a reason.
  *
- * <p>All dollars are before fees, because the engine does not book fees. The day rolls at 17:00 Chicago time. Every
+ * <p>The engine books before fees; the broker's books then correct it ({@link PhaseTracker#reconcile}). The day rolls at 17:00 Chicago time. Every
  * booking is written to disk at once, so a restart neither re-opens an ended day nor forgets the phase profit.
  *
  * <p>V8: the day and phase logic lives in {@link PhaseTracker}, shared with every strategy; this class keeps the

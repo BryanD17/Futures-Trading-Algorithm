@@ -114,7 +114,7 @@ reconcile; nothing is blocked that was not blocked before.
 
 ## Payout tracker
 
-Per account, from booked trades (gross, like the rest of the engine; Topstep's numbers are net and lower):
+Per account, from TopstepX's own trades once the engine has read them (net, trades made by hand included; MM accounts), else empty:
 
 - standard path: days with net ≥ $150 since the last payout, out of 5;
 - consistency path: traded days since the last payout, out of 3, and best day ÷ net ≤ 40%;
@@ -128,7 +128,7 @@ Per account, from booked trades (gross, like the rest of the engine; Topstep's n
 
 | Call | Answer |
 |---|---|
-| `GET /api/accounts` | `AccountView[]` (spec section 6, plus `computedAt`, `gross: true`, more payout fields) |
+| `GET /api/accounts` | `AccountView[]` (spec section 6, plus `computedAt`, `gross` (false once matched with TopstepX), `handToday`, `handTradesToday`, `syncedAt`, more payout fields) |
 | `GET /api/accounts/{key}` | one `AccountView`; 404 for an unknown key |
 | `PATCH /api/accounts/{key}` | `{strategy?, phase?, path?, accountClass?, enabled?, paused?}`; 409 `{reason}` when the account is not flat and `strategy`/`phase` change; 400 for an unknown value |
 | `POST /api/accounts/{key}/flatten` | 409 when the account is not running |

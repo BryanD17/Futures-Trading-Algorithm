@@ -86,6 +86,9 @@ class LiveCombinedTest {
             return s;
         }
         @Override public List<Candle> fetchThirtyMinuteBars(String symbol, int days) { return history; }
+        /** What the broker has for the account; null = it cannot tell. */
+        volatile com.topstep.trading.connector.AccountBooks books;
+        @Override public com.topstep.trading.connector.AccountBooks fetchAccountBooks(Instant since) { return books; }
     }
 
     private List<Candle> days(int n) {
@@ -745,5 +748,36 @@ class LiveCombinedTest {
         Files.writeString(dir.resolve("momentum.state"), "day=2026-10-14\ndone=perhaps\n");
         openAlone();
         assertThat(Files.exists(dir.resolve("momentum.state.bad"))).isTrue();
+    }
+
+    private com.topstep.trading.connector.AccountBooks byHand(double net) {
+        return new com.topstep.trading.connector.AccountBooks("50KTC-TEST", 50_000 + net,
+                List.of(new com.topstep.trading.connector.AccountBooks.Execution("1", "by-hand", at(0), net, 0)), true);
+    }
+
+    /** The owner traded the account before the engine started, and again while it runs. */
+    @Test void tradesMadeByHandCountForTheLimitsAndThePhase() throws Exception {
+        broker.books = byHand(1530.20);
+        start();
+        var tracker = runner.getCombinedLimits().tracker();
+        assertThat(tracker.snapshot(clock.now).phaseProfit()).as("read before the first signal").isCloseTo(1530.20, org.assertj.core.api.Assertions.within(0.001));
+        assertThat(tracker.snapshot(clock.now).handTradesToday()).isEqualTo(1);
+        assertThat(runner.getAccountState().getCurrentBalance()).isCloseTo(51_530.20, org.assertj.core.api.Assertions.within(0.001));
+
+        broker.books = byHand(-1000);
+        runner.syncAccountBooks();
+        live(30, INSIDE);
+        live(60, ABOVE);
+        trade(ABOVE);
+        assertThat(broker.position).as("the day's loss limit was used up by hand: %s", broker.ops).isZero();
+        assertThat(text()).contains("DAILY LOSS STOP");
+    }
+
+    @Test void theBooksAreLeftAloneWhileATradeIsOpen() throws Exception {
+        openMomentum();
+        broker.books = byHand(-1000);
+        runner.syncAccountBooks();
+        assertThat(runner.getCombinedLimits().tracker().snapshot(clock.now).phaseProfit()).isZero();
+        assertThat(broker.position).isEqualTo(5);
     }
 }
