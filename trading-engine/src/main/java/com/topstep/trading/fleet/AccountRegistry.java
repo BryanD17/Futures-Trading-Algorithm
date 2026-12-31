@@ -134,7 +134,8 @@ public final class AccountRegistry {
                     PayoutPath.STANDARD,
                     // Single-account fallback: unless accounts.A.class is set, read the class off the API name
                     // (PRAC = practice, 50KTC = Combine, EXPRESS/XFA = funded) so the dashboard labels it right.
-                    AccountClass.parse("accounts.A.class", config.getString("accounts.A.class", AccountClass.ofApiName(id).name())),
+                    AccountClass.parse("accounts.A.class", config.getString("accounts.A.class",
+                            id.isBlank() ? "PRACTICE" : AccountClass.ofApiName(id).name())),
                     true, false));
         }
         AccountRuntimeState state = AccountRuntimeState.load(stateDir.resolve(AccountRuntimeState.FILE_NAME));
